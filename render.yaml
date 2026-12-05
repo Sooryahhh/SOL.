@@ -5,6 +5,3 @@ services:
     plan: free
     autoDeployTrigger: commit
     healthCheckPath: /health
-    envVars:
-      - key: SOL_ACCESS_PASSWORD
-        generateValue: true

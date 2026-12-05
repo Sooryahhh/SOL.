@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+node_modules
+*.exe
+*.zip
+*.log
+*.test.mjs
+coverage
+start-windows.cmd
