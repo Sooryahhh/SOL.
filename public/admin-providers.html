@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOL provider administration</title>
+<main>
+  <h1>Provider administration</h1>
+  <label>Administrator token <input type="password" id="token" autocomplete="off"></label>
+  <button type="button" id="load">Load providers</button>
+  <fieldset id="providers" hidden><legend>Approved providers</legend></fieldset>
+  <button type="button" id="save" hidden>Save until restart</button>
+  <p id="status" role="status"></p>
+</main>
+<script type="module" src="/admin-providers.js"></script>
+</html>

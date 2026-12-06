@@ -12,6 +12,18 @@ export function movieBox(request = fetch, configuredOrigin = process.env.MOVIEBO
   const internal = hosted && process.env.SOL_EMBEDDED_PROVIDER === '1' && origin === localOrigin;
   const allowed = new Set((process.env.SOL_ALLOWED_PROVIDERS ?? (hosted ? '' : 'moviebox'))
     .split(',').map(value=>value.trim()).filter(value=>supported.has(value)));
+  const enabled = new Set((process.env.SOL_ENABLED_PROVIDERS ?? [...allowed].join(','))
+    .split(',').map(value=>value.trim()).filter(value=>allowed.has(value)));
+  function configuration() {
+    return {connected:Boolean(origin), approved:origin?[...allowed]:[], enabled:origin?[...enabled]:[]};
+  }
+  function configure(ids) {
+    if(!origin||!Array.isArray(ids)||ids.length>allowed.size||ids.some(id=>!allowed.has(id)))return null;
+    enabled.clear();
+    for(const id of ids)enabled.add(id);
+    latest=undefined;
+    return configuration();
+  }
   const catalogues = new Map();
   if (origin) {
     const url = new URL(origin);
@@ -43,12 +55,13 @@ export function movieBox(request = fetch, configuredOrigin = process.env.MOVIEBO
   async function providers() {
     if (!origin || !allowed.size) return [];
     const entries = await json('/api/providers');
-    return entries.filter(entry=>allowed.has(entry?.id) && typeof entry.label==='string')
+    return entries.filter(entry=>enabled.has(entry?.id) && typeof entry.label==='string')
       .map(({id,label})=>({id,label,homepage:id==='moviebox'}));
   }
   function forProvider(id='moviebox') {
     requireOrigin();
     if (!allowed.has(id)) throw Object.assign(Error('This provider is not authorized for SOL.'), {code:'PROVIDER_NOT_AUTHORIZED'});
+    if (!enabled.has(id)) throw Object.assign(Error('This approved provider is switched off.'), {code:'PROVIDER_DISABLED'});
     if (!catalogues.has(id)) catalogues.set(id,catalogue(json,id));
     return catalogues.get(id);
   }
@@ -163,7 +176,7 @@ export function movieBox(request = fetch, configuredOrigin = process.env.MOVIEBO
     try{await json('/api/version');result.provider='reachable';}
     catch(error){result.provider=reason(error);return result;}
     try{
-      if(!allowed.has('moviebox'))return result;
+      if(!enabled.has('moviebox'))return result;
       const films=await json('/api/home?tab=2&page=0');
       result.upstream='catalogue_response';
       result.catalogue=Array.isArray(films)?films.length?'available':'empty':'invalid_response';
@@ -191,5 +204,5 @@ export function movieBox(request = fetch, configuredOrigin = process.env.MOVIEBO
     return pendingReadiness;
   }
   return {page:(page,p='moviebox')=>{const api=forProvider(p);return p==='moviebox'?api.page(page):Promise.resolve({films:[],nextPage:null});},
-    search:(q,p)=>forProvider(p).search(q), providers, options, captions, caption, stream, diagnostics, ready};
+    search:(q,p)=>forProvider(p).search(q), providers, options, captions, caption, stream, diagnostics, ready, configuration, configure};
 }

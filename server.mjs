@@ -1,17 +1,20 @@
 import {theatreService} from './social.mjs';
 import {movieBox} from './moviebox.mjs';
 import http from 'node:http';
-import {randomBytes,timingSafeEqual} from 'node:crypto';
+import {createHash,randomBytes,timingSafeEqual} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 const secret=()=>randomBytes(24).toString('hex');
 function providerFailure(send,error,message) {
  if(error.code==='PROVIDER_NOT_AUTHORIZED')return send(403,{error:error.message,code:'provider_not_authorized'});
+ if(error.code==='PROVIDER_DISABLED')return send(403,{error:error.message,code:'provider_disabled'});
  if(error.code==='PROVIDER_UNCONFIGURED')return send(503,{error:error.message,code:'provider_unconfigured'});
  if([401,403,429].includes(error.providerStatus))return send(502,{error:'Provider returned HTTP '+error.providerStatus+'.',code:'provider_http_'+error.providerStatus});
  return send(503,{error:message,code:'provider_unavailable'});
 }
-export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMembership=process.env.NODE_ENV==='production'}={}){
+export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMembership=process.env.NODE_ENV==='production',adminToken=process.env.SOL_ADMIN_TOKEN}={}){
+ const digest=value=>createHash('sha256').update(value).digest();
+ const adminDigest=typeof adminToken==='string'&&adminToken.length>=32?digest('Bearer '+adminToken):null;
  const results = new Map();
  const rooms=new Map(); const catalog=new Map(movies.map(m=>[m.id,m]));
  for(const m of movies){const u=new URL(m.url);if(!/^[\w-]{1,80}$/.test(m.id)||typeof m.title!=='string'||u.protocol!=='https:'||u.username||u.password||u.hash)throw Error('Invalid catalogue entry');}
@@ -23,6 +26,19 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
  const send=(status,data)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};
  try{
  const u=new URL(req.url,'http://localhost'); const path=u.pathname;
+ if(req.method==='GET'&&['/admin/providers','/admin-providers.js'].includes(path)){
+   if(!adminDigest)return send(404,{error:'Not found'});
+   const html=path==='/admin/providers';
+   res.writeHead(200,{'Content-Type':html?'text/html; charset=utf-8':'text/javascript; charset=utf-8',
+     'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
+     'Content-Security-Policy':"default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"});
+   res.end(await readFile(new URL(html?'public/admin-providers.html':'public/admin-providers.js',import.meta.url)));return;
+ }
+ if(path==='/api/admin/providers'){
+   if(!adminDigest)return send(404,{error:'Not found'});
+   if(!timingSafeEqual(adminDigest,digest(req.headers.authorization||'')))return send(401,{error:'Administrator credentials required'});
+   if(req.method==='GET')return send(200,provider.configuration());
+ }
  if(req.method==='GET'&&['/','/app.js','/style.css','/theatre.js','/theatre.css','/discovery.js'].includes(path)){const name=path==='/'?'index.html':path.slice(1);res.writeHead(200,{'Content-Type':name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});res.end(await readFile(new URL('public/'+name,import.meta.url)));return;}
  function setRoomCookie(id,member){
    if(requireMembership)res.appendHeader('Set-Cookie','sol_room='+member+'; Path=/api/rooms/'+id+'; HttpOnly; Secure; SameSite=Strict; Max-Age=86400');
@@ -70,6 +86,10 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
  }
  for(const [id,r] of rooms)if(now()-r.touched>86400000)rooms.delete(id);
  let body={};if(req.method==='POST'){if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']??''))return send(415,{error:'JSON required'});let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>(path.endsWith("/social")?65536:8192))return send(413,{error:'Too large'});}body=JSON.parse(raw);if(!body||typeof body!=='object'||Array.isArray(body))return send(400,{error:'Invalid body'});}
+ if(path==='/api/admin/providers'&&req.method==='POST'){
+   const updated=provider.configure(body.enabled);
+   return updated?send(200,updated):send(400,{error:'Only deployment-approved providers can be enabled.'});
+ }
  if(path==='/api/join'&&req.method==='POST')return social.join(req.socket.remoteAddress,body.code,(status,data)=>{if(status===200)setRoomCookie(data.id,data.member);return send(status,data);});
  if(path==='/api/rooms'&&req.method==='POST'){const movie = catalog.get(body.movie) || results.get(body.movie);if(!movie)return send(400,{error:'Unknown movie'});if(rooms.size>=100)return send(503,{error:'Room limit'});if(body.quality!==undefined&&!/^\d{3,4}p$/.test(body.quality))return send(400,{error:'Invalid quality'});const id=secret(),host=secret();rooms.set(id,{movie: catalog.has(body.movie) ? movie : {...movie,quality:body.quality,url:"/api/rooms/"+id+"/video"},host,playing:false,position:0,at:now(),version:1,messages:[],touched:now()});const room=rooms.get(id);room.code=social.newCode();const admission=social.add(room,true);setRoomCookie(id,admission.member);return send(201,{id,host,...admission});}
  const match=/^\/api\/rooms\/([a-f0-9]{48})(?:\/(control|chat|video|social|captions))?$/.exec(path);if(!match)return send(404,{error:'Not found'});const r=rooms.get(match[1]);if(!r)return send(404,{error:'Room expired or invalid'});

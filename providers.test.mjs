@@ -40,7 +40,8 @@ test('provider isolation, namespaced search, room quality and private WebVTT',as
       default:assert.fail(url.pathname);
     }
   },'http://127.0.0.1:8787');
-  const app=createApp({provider:adapter,requireMembership:true});
+  const adminToken='fixture-administrator-token-long-enough';
+  const app=createApp({provider:adapter,requireMembership:true,adminToken});
   await new Promise(resolve=>app.listen(0,'127.0.0.1',resolve));
   t.after(()=>app.close());
   const call=(path,options)=>fetch('http://127.0.0.1:'+app.address().port+path,options);
@@ -66,4 +67,14 @@ test('provider isolation, namespaced search, room quality and private WebVTT',as
   assert.equal(await video.text(),'abc');
   assert.deepEqual(await (await call(root+'/captions',{headers})).json(),[{label:'English',index:0}]);
   assert.match(await (await call(root+'/captions?track=0',{headers})).text(),/^WEBVTT/);
+  const admin='/api/admin/providers';
+  assert.equal((await call(admin)).status,401);
+  const adminHeaders={authorization:'Bearer '+adminToken,'content-type':'application/json'};
+  const config=enabled=>call(admin,{method:'POST',headers:adminHeaders,body:JSON.stringify({enabled})});
+  assert.equal((await config(['fourkhdhub'])).status,400);
+  assert.equal((await config([])).status,200);
+  assert.deepEqual(await (await call('/api/moviebox/providers')).json(),[]);
+  assert.equal((await call('/api/moviebox/search?q=Fixture&p=moviebox')).status,403);
+  assert.equal((await config(['moviebox'])).status,200);
+  assert.deepEqual((await (await call('/api/moviebox/providers')).json()).map(p=>p.id),['moviebox']);
 });
