@@ -18,7 +18,7 @@ export function categories(films) {
     ...genres.map(([label,...aliases])=>[label,label,films.filter(f=>values(f.genre).some(v=>aliases.includes(v)))])
   ].filter(([, ,movies])=>movies.length);
 }
-export function setupDiscovery({api,selectFeature,restoreHome,renderRows,onProviderChange}) {
+export function setupDiscovery({api,selectFeature,restoreHome,renderRows,onProviderChange,regionalRows,loadRegionalCarousel}) {
   const tab=document.getElementById('video-player-tab'), controls=document.getElementById('discovery-controls');
   const navigation=document.getElementById('discovery-categories'),load=document.getElementById('discovery-more');
   const status=document.getElementById('discovery-status');
@@ -28,7 +28,8 @@ export function setupDiscovery({api,selectFeature,restoreHome,renderRows,onProvi
   let providers, provider, revision=0;
   function update() {
     if(!active)return;
-    const all=[...films.values()], available=categories(all);
+    const all=[...films.values()], regional=provider?.id==='regional';
+    const available=regional?regionalRows():categories(all);
     navigation.replaceChildren();
     for(const name of ['All',...available.map(([label])=>label)]){
       const button=document.createElement('button');button.type='button';
@@ -38,9 +39,10 @@ export function setupDiscovery({api,selectFeature,restoreHome,renderRows,onProvi
     }
     const matched=available.find(([label])=>label===selection);
     const shown=matched?matched[2]:all;
-    if(shown.length)selectFeature(shown.find(movie=>movie.backdrop_url)||shown[0]);
+    if(regional)loadRegionalCarousel(matched?shown:available[0]?.[2]||[]);
+    else if(shown.length)selectFeature(shown.find(movie=>movie.backdrop_url)||shown[0]);
     else selectFeature();
-    const rows=matched?[matched]:[['Catalogue',provider?.label||'Catalogue',all],...available];
+    const rows=matched?[matched]:regional?available:[['Catalogue',provider?.label||'Catalogue',all],...available];
     renderRows(rows.filter(([, ,movies])=>movies.length).map(([label,title,movies])=>['discovery-'+label.replace(/\W+/g,'-'),title,movies]));
     load.hidden=page===null;
   }
@@ -67,16 +69,16 @@ export function setupDiscovery({api,selectFeature,restoreHome,renderRows,onProvi
     sessionStorage.setItem('sol-provider',id);
     revision++;films.clear();loading=false;load.disabled=false;controls.classList.remove('loading');
     page=provider.homepage?0:null;
-    status.textContent=provider.homepage?'':'Use Search to find films from '+provider.label+'.';
+    status.textContent=provider.homepage||provider.id==='regional'?'':'Use Search to find films from '+provider.label+'.';
     update();more();onProviderChange();
   }
   picker.onchange=()=>choose(picker.value);
   async function initProviders(){
     try{
-      providers=await api('/api/moviebox/providers');
+      const media=await api('/api/moviebox/providers').catch(()=>[]);
+      providers=[{id:'regional',label:'Malayalam catalogue'},...media];
       picker.replaceChildren(...providers.map(entry=>new Option(entry.label,entry.id)));
-      picker.parentElement.hidden=!providers.length;
-      if(!providers.length){page=null;status.textContent='No cloud media providers are enabled.';update();return;}
+      picker.parentElement.hidden=!media.length;
       const saved=sessionStorage.getItem('sol-provider');
       picker.value=providers.some(entry=>entry.id===saved)?saved:providers[0].id;
       choose(picker.value);

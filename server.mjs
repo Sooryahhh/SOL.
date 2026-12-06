@@ -1,5 +1,6 @@
 import {theatreService} from './social.mjs';
 import {movieBox} from './moviebox.mjs';
+import {regionalCatalogue} from './regional.mjs';
 import http from 'node:http';
 import {createHash,randomBytes,timingSafeEqual} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
@@ -12,12 +13,13 @@ function providerFailure(send,error,message) {
  if([401,403,429].includes(error.providerStatus))return send(502,{error:'Provider returned HTTP '+error.providerStatus+'.',code:'provider_http_'+error.providerStatus});
  return send(503,{error:message,code:'provider_unavailable'});
 }
-export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMembership=process.env.NODE_ENV==='production',adminToken=process.env.SOL_ADMIN_TOKEN}={}){
+export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMembership=process.env.NODE_ENV==='production',adminToken=process.env.SOL_ADMIN_TOKEN,regional=regionalCatalogue(),regionalLinks={}}={}){
  const digest=value=>createHash('sha256').update(value).digest();
  const adminDigest=typeof adminToken==='string'&&adminToken.length>=32?digest('Bearer '+adminToken):null;
  const results = new Map();
  const rooms=new Map(); const catalog=new Map(movies.map(m=>[m.id,m]));
  for(const m of movies){const u=new URL(m.url);if(!/^[\w-]{1,80}$/.test(m.id)||typeof m.title!=='string'||u.protocol!=='https:'||u.username||u.password||u.hash)throw Error('Invalid catalogue entry');}
+ const directMatches=new Map(movies.filter(movie=>/^tmdb:[1-9]\d{0,11}$/.test(movie.tmdbId)).map(movie=>[movie.tmdbId,movie.id]));
  const social=theatreService(rooms,now);
  const valid=(a,b)=>typeof a==='string'&&a.length===b.length&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
  const position=(r,t)=>Math.max(0,r.position+(r.playing?Math.max(0,t-r.at)/1000:0));
@@ -48,6 +50,26 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
      results.set(film.id,{id:film.id,title:film.title,description:film.description});
      if(results.size>5000)results.delete(results.keys().next().value);
    }
+ }
+ if(req.method==='GET'&&path==='/api/regional/malayalam'){
+   const data=await regional();
+   return send(data.rows.length?200:503,{...data,films:data.films.map(film=>({...film,playbackId:directMatches.get(film.id)})),
+     ...(data.rows.length?{}:{error:'Malayalam catalogue is temporarily unavailable.'})});
+ }
+ if(req.method==='GET'&&path==='/api/regional/playback'){
+   const id=u.searchParams.get('id');
+   if(!/^tmdb:[1-9]\d{0,11}$/.test(id||''))return send(400,{error:'Invalid TMDB film identifier'});
+   if(directMatches.has(id))return send(200,{playbackId:directMatches.get(id)});
+   const linked=Object.hasOwn(regionalLinks,id)?regionalLinks[id]:null;
+   if(typeof linked!=='string'||!/^[a-z0-9_]+:[\w-]{1,128}$/.test(linked))return send(200,{playbackId:null});
+   const film=(await regional()).films.find(movie=>movie.id===id);
+   if(!film)return send(404,{error:'Unknown Malayalam film'});
+   try{
+     const supported=await provider.options(linked);
+     if(!supported.playable)return send(200,{playbackId:null});
+     remember([{id:linked,title:film.title,description:film.description}]);
+     return send(200,{playbackId:linked});
+   }catch{return send(200,{playbackId:null});}
  }
  if(req.method==='GET'&&path==='/api/moviebox/providers'){
    try{return send(200,await provider.providers());}
@@ -120,7 +142,8 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const movies = JSON.parse(process.env.SOL_CATALOG_JSON || await readFile(new URL('catalog.json',import.meta.url),'utf8'));
-  const server = createApp({movies});
+  const regionalLinks=JSON.parse(process.env.SOL_REGIONAL_PLAYBACK_MAP || '{}');
+  const server = createApp({movies,regionalLinks});
   const port = Number(process.env.PORT ?? 4000);
   server.listen(port, process.env.HOST ?? '127.0.0.1', () => console.log('Sol Web listening on port '+port));
   function drain() {

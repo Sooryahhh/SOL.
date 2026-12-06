@@ -249,6 +249,8 @@ function setupHome() {
     return [movie.year,movie.language,movie.genre,movie.duration,movie.rating].flat().filter(Boolean).join(' · ');
   }
   let catalogue=[],searchResults=[],searchTimer,searchRevision=0,soloRevision=0;
+  let regionalCollections=[];
+  const regionalFilm=movie=>movie.id.startsWith('tmdb:');
   let saved=new Map();
   try { saved=new Map(JSON.parse(localStorage.getItem('sol-watchlist')||'[]').map(movie=>[movie.id,movie])); } catch {}
   let discovery, activeSolo, featuredIndex=0, slides=[], carouselTimer, touchStart;
@@ -324,8 +326,13 @@ function setupHome() {
   };
   function directSource(movie) { return /^https:\/\//i.test(movie.url||''); }
   const providerSearch=(title,p)=>'/api/moviebox/search?'+new URLSearchParams({q:title,...(p?{p}:{})});
-  function playable(movie) { return directSource(movie)||movie.id.includes(':'); }
+  function playable(movie) { return regionalFilm(movie)?Boolean(movie.playbackId):directSource(movie)||movie.id.includes(':'); }
   async function launch(movie,party) {
+    if(regionalFilm(movie)){
+      if(!movie.playbackId)return;
+      const source=catalogue.find(entry=>entry.id===movie.playbackId);
+      return launch({...movie,...source,id:movie.playbackId},party);
+    }
     const status=searchDialog.open?$('search-status'):$('home-status');
     const revision=++soloRevision;
     let quality;
@@ -458,7 +465,17 @@ function setupHome() {
     buttons.replaceChildren(...actions(movie));
     const detailId=movie.id;
     details.dataset.movie=detailId;
-    if(movie.id.includes(':'))api('/api/moviebox/availability?id='+encodeURIComponent(movie.id)).then(({qualities})=>{
+    if(regionalFilm(movie)&&!movie.playbackId){
+      $('details-playback').textContent='Checking playback availability…';
+      api('/api/regional/playback?id='+encodeURIComponent(movie.id)).then(({playbackId})=>{
+        if(!details.open||details.dataset.movie!==detailId)return;
+        $('details-playback').textContent=playbackId?'':'No authorized playback source is available for this title.';
+        if(playbackId)buttons.replaceChildren(...actions({...movie,playbackId}));
+      }).catch(()=>{
+        if(details.open&&details.dataset.movie===detailId)$('details-playback').textContent='Playback availability could not be checked.';
+      });
+    }else $('details-playback').textContent='';
+    if(!regionalFilm(movie)&&movie.id.includes(':'))api('/api/moviebox/availability?id='+encodeURIComponent(movie.id)).then(({qualities})=>{
       if(!details.open||details.dataset.movie!==detailId||!qualities?.length)return;
       const label=document.createElement('label');
       label.textContent='Quality ';
@@ -488,9 +505,10 @@ function setupHome() {
   function renderRows(discoveryRows) {
     const container=$('home-rows');
     const watchlist=['saved-row','My List',[...saved.values()]];
-    const homeCollections=categories(catalogue).filter(([label])=>['Latest','Malayalam','Romance','Action','Comedy','Thriller'].includes(label)).map(([label,title,items])=>['home-'+label,label==='Latest'?'Latest Releases':label==='Malayalam'?'Malayalam Cinema':title,items]);
+    const otherFilms=catalogue.filter(movie=>!regionalFilm(movie));
+    const homeCollections=regionalCollections.map(([key,title,items])=>['regional-'+key.replaceAll('.','-'),title,items]);
     const resume=['resume-row','Continue Watching',[...history.values()].reverse().map(x=>x.movie)];
-    const rows=discoveryRows?[...discoveryRows,resume,watchlist]:[['catalogue-row','Movies',catalogue],...homeCollections,watchlist,resume];
+    const rows=discoveryRows?[...discoveryRows,resume,watchlist]:[...homeCollections,...(otherFilms.length?[['catalogue-row','Movies',otherFilms]]:[]),watchlist,resume];
     for(const section of [...container.children])if(!rows.some(([id])=>id===section.id))section.remove();
     for(const [id,title,movies] of rows) {
       if(id==='resume-row'&&!movies.length){$(id)?.remove();continue;}
@@ -517,8 +535,13 @@ function setupHome() {
   }
   function renderSearch() { $('search-results').replaceChildren(...searchResults.map(card)); }
   async function search(query,revision) {
-    const local=discovery?.active&&discovery.provider?[]:catalogue.filter(movie=>movie.title.toLowerCase().includes(query.toLowerCase()));
+    const selected=discovery?.active?discovery.provider:undefined;
+    const local=catalogue.filter(movie=>(!selected||selected==='regional'&&regionalFilm(movie))&&movie.title.toLowerCase().includes(query.toLowerCase()));
     searchResults=local;renderSearch();
+    if(selected==='regional'){
+      $('search-status').textContent=local.length?'':'No matching Malayalam films.';
+      return;
+    }
     $('search-status').textContent='Searching provider…';
     if(!local.length){
       for(let i=0;i<4;i++){const skeleton=document.createElement('div');skeleton.className='home-skeleton';$('search-results').append(skeleton);}
@@ -531,7 +554,7 @@ function setupHome() {
       $('search-status').textContent=searchResults.length?'':'No matching films.';
     } catch(error) {
       if(revision!==searchRevision)return;
-      renderSearch();$('search-status').textContent=error.message;
+      renderSearch();$('search-status').textContent=local.length?'':error.message;
     }
   }
   function schedule(immediate=false) {
@@ -543,15 +566,25 @@ function setupHome() {
   $('moviebox-search').onsubmit=event=>{event.preventDefault();schedule(true);};
   $('search').oninput=()=>schedule();
   window.addEventListener('resize',()=>{for(const rail of $('home-rows').querySelectorAll('.home-carousel'))rail.onscroll();});
-  discovery=setupDiscovery({api,selectFeature,onProviderChange:()=>{if(searchDialog.open)schedule(true);},restoreHome:()=>{loadCarousel(catalogue);renderRows();},renderRows});
+  const homeSlides=()=>regionalCollections[0]?.[2]||catalogue;
+  discovery=setupDiscovery({api,selectFeature,onProviderChange:()=>{if(searchDialog.open)schedule(true);},
+    restoreHome:()=>{loadCarousel(homeSlides());renderRows();},renderRows,regionalRows:()=>regionalCollections,loadRegionalCarousel:loadCarousel});
   function updateHome(movies) {
     catalogue=[...new Map([...catalogue,...movies].map(movie=>[movie.id,movie])).values()];
     if(discovery.active)return;
-    loadCarousel(catalogue);
+    loadCarousel(homeSlides());
     renderRows();
   }
   api('/api/movies').then(updateHome).catch(error=>{$('home-status').textContent=error.message;});
-  api('/api/moviebox/catalogue?page=0').then(({films})=>updateHome(films)).catch(error=>{
+  api('/api/moviebox/catalogue?page=0').then(({films})=>updateHome(films)).catch(()=>{});
+  api('/api/regional/malayalam').then(({films,rows,incomplete})=>{
+    const indexed=new Map(films.map(film=>[film.id,film]));
+    regionalCollections=rows.map(({key,title,ids})=>[key,title,ids.map(id=>indexed.get(id)).filter(Boolean)]).filter(([, ,items])=>items.length);
+    updateHome(films);
+    if(discovery.active&&discovery.provider==='regional')discovery.refresh();
+    if(searchDialog.open)schedule(true);
+    $('home-status').textContent=incomplete?'Some Malayalam collections are temporarily unavailable.':'';
+  }).catch(error=>{
     $('home-status').textContent=error.message;
   });
 }

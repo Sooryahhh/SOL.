@@ -7,7 +7,7 @@ RUN git init && git remote add origin https://github.com/MasadMoral/moviebox-web
 FROM node:24-bookworm-slim AS sol-base
 WORKDIR /app
 COPY public/ public/
-COPY catalog.json catalogue.mjs moviebox.mjs server.mjs social.mjs package.json ./
+COPY catalog.json catalogue.mjs regional.mjs moviebox.mjs server.mjs social.mjs package.json ./
 COPY start-cloud.sh ./
 ENV HOST=0.0.0.0 NODE_ENV=production
 USER node
