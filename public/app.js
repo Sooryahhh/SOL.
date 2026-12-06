@@ -1,9 +1,11 @@
 import {htmlPlayback,setupWatchUrl,youtubePlayback} from './watch-url.js';
 import {categories,setupDiscovery} from './discovery.js';
 
-const nativeHls=Boolean(document.createElement('video').canPlayType('application/vnd.apple.mpegurl'));
-const hlsAvailable=nativeHls||typeof globalThis.MediaSource?.isTypeSupported==='function'||
+const mseAvailable=typeof globalThis.MediaSource?.isTypeSupported==='function'||
   typeof globalThis.ManagedMediaSource?.isTypeSupported==='function';
+const nativeHls=Boolean(document.createElement('video').canPlayType('application/vnd.apple.mpegurl'))&&
+  (!mseAvailable||navigator.vendor.startsWith('Apple'));
+const hlsAvailable=nativeHls||mseAvailable;
 let hlsScript;
 const hlsPlayers=new WeakMap();
 function loadHls(){
@@ -110,7 +112,7 @@ const embedded=youtubePlayback($('youtube-screen'),{
   onReady:()=>{playback();timeline();if(soloUrl)$('status').textContent='Press Play in YouTube';else sync();},
   onState:()=>{playback();timeline();},onError:fail
 });
-let player=html;
+  let player=html,sourceTimer;
 if(id)setupTheatre(id,host);
 else{
   document.body.classList.add('in-theatre','watch-solo');
@@ -124,12 +126,21 @@ function loadRoomSource(movie){
   if(sourceKey===key)return;
   sourceKey=key;
   const usesYoutube=movie.format==='youtube';
+  clearTimeout(sourceTimer);
   player.destroy();player=usesYoutube?embedded:html;
   $('title').textContent=movie.title;
   $('youtube-screen').hidden=!usesYoutube;
   stage.classList.toggle('youtube-stage',usesYoutube);
   stage.classList.toggle('url-media',movie.kind==='url'||Boolean(soloUrl));
   video.hidden=usesYoutube;
+  if(!usesYoutube&&(movie.kind==='url'||soloUrl)){
+    sourceTimer=setTimeout(()=>{
+      if(video.dataset.source===movie.url&&video.readyState<1){
+        fail(Error('The video did not load. Check whether the direct link is still valid and the host permits browser playback.'));
+        if(soloUrl)$('status').textContent='Playback unavailable';
+      }
+    },16000);
+  }
   player.load(movie);
 }
 function sync(){
@@ -175,7 +186,7 @@ video.addEventListener('error',()=>{
     4:'The source could not load. Check the direct link, permission and video format.'};
   fail(Error(errors[video.error?.code]||'The stream could not load. Check expiry and cross-origin playback permissions.'));
 });
-for(const event of ['playing','canplay'])video.addEventListener(event,()=>{$('error').textContent='';});
+for(const event of ['playing','canplay'])video.addEventListener(event,()=>{clearTimeout(sourceTimer);$('error').textContent='';});
 async function control(playing,position){
   if(!host||sending||!latest)return;
   sending=true;epoch++;
@@ -246,7 +257,7 @@ function state(button, active, label) {
 function playback() {
   const playing=player.getPlaybackState()==='playing';
   state($('toggle'),playing,playing?'Pause':'Play');
-  youtubeToggle.textContent=playing?'Pause together':'Play together';
+  youtubeToggle.textContent=(latest?.playing??playing)?'Pause together':'Play together';
   reveal();
 }
 for (const event of ['play','pause','ended']) video.addEventListener(event, playback);
@@ -295,7 +306,7 @@ seek.onchange=()=>{const position=Number(seek.value);dragging=false;seekTo(posit
 seek.onblur=()=>{dragging=false;timeline();};
 $('toggle').onclick=async()=>{
   if(!canControl||(!latest&&!soloUrl)||sending||!player.isReady())return;
-  const play=player.getPlaybackState()!=='playing';
+  const play=player===embedded&&!soloUrl?!latest.playing:player.getPlaybackState()!=='playing';
   try{
     if(play){if(player.getPlaybackState()==='ended')player.seek(0);await player.play();enabled=true;}
     else player.pause();
