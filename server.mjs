@@ -118,11 +118,14 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
  }
  if(req.method==='GET'&&path==='/health/streaming'){
    const diagnostics=await provider.diagnostics?.()??{provider:'unconfigured',upstream:'not_checked',catalogue:'not_checked',streaming:'unverified'};
+   const nativeStatus=omss.native?await omss.health().catch(()=>'unavailable'):'inactive';
+   const omssAvailable=omss.native?['degraded','operational'].includes(nativeStatus):await omssReady();
    return send(200,{server:'ok',directCatalogue:catalog.size,...diagnostics,
-     omss:{ready:await omssReady(),providers:omss.enabled,configuredTitles:omss.ids.size,delivery:'direct'},
+     omss:{ready:omssAvailable,providers:omss.enabled,configuredTitles:omss.ids.size,delivery:'direct'},
      cinepro:{version:'1.0.0',revision:'98ba005f75d2675877774f5a676b3bc1c4150c27',active:omss.native,
-       status:omss.native?await omss.health().catch(()=>'unavailable'):'inactive',
-       blocker:omss.native?null:process.env.SOL_CINEPRO_BLOCKER||null,registeredProviders:[]}});
+       status:nativeStatus,blocker:omss.native?null:process.env.SOL_CINEPRO_BLOCKER||null,
+       registeredProviders:nativeStatus==='inactive'||nativeStatus==='degraded'?[]:null,
+       sourceCheck:await omss.checkSourceRoute(nativeStatus)}});
  }
  for(const [id,r] of rooms)if(now()-r.touched>86400000)rooms.delete(id);
  let body={};if(req.method==='POST'){if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']??''))return send(415,{error:'JSON required'});let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>(path.endsWith("/social")?65536:8192))return send(413,{error:'Too large'});}body=JSON.parse(raw);if(!body||typeof body!=='object'||Array.isArray(body))return send(400,{error:'Invalid body'});}

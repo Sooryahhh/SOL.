@@ -35,6 +35,18 @@ CinePro's pinned launcher discovers every module in its provider directory. The 
 
 Every module would require separate upstream approval and review of its service dependencies before inclusion. No media, ad, authentication, token or regional controls are bypassed by SOL. SOL sends only loopback health and vetted TMDB movie lookups to CinePro and never exposes its proxy. Only direct HTTPS media on approved hosts passes the browser delivery rules.
 
+The [pinned provider source](https://github.com/cinepro-org/core/tree/98ba005f75d2675877774f5a676b3bc1c4150c27/src/providers) shows these format paths. These are implementation capabilities, not verified browser streams.
+
+| Provider modules | Source formats relevant to SOL | Conditions for integration |
+| --- | --- | --- |
+| CineSu, Icefy, VidSrc, VidZee, VixSrc | HLS | Requires approval for the upstream service and a direct HTTPS stream whose manifest, segments, and any captions are browser-accessible. |
+| Peachify, Popr, VidApi, Videasy, VidNest, VidRock, Tulnex | MP4 and/or HLS; some modules also detect formats SOL does not accept | Requires upstream authorization and end-to-end validation that the specific release is direct, uses an approved host, and permits browser and Watch Party access. |
+| MafiaEmbed | HLS and inferred file formats | The source implementation depends on upstream session access. SOL's direct delivery requires a supported contract that works without relaying upstream credentials. |
+| FshareTV | MP4 or the returned video MIME subtype; movie lookups | Requires authorization covering the specific hosted file and direct browser delivery. |
+| 02MovieDownloader, AnyEmbed, Fmovies4U | MP4 or HLS paths depending on the module | Disabled by CinePro at this revision. Approval and a supported access path would be needed before any change. |
+
+The public streaming diagnostic checks a fixed released Malayalam title (Premalu, TMDB 1149791) through CinePro's actual movie-source route only when CinePro reports zero registered providers. This uses the existing TMDB configuration and does not contact any media source. The sanitized result is cached for five minutes. NO_SOURCES_AVAILABLE with zero providers confirms that the request reached the source lookup after metadata validation. It makes no claim about availability from any upstream media service.
+
 For native startup, securely set TMDB_API_KEY to a valid TMDB v3 API key and set SOL_CINEPRO_ENABLED=1. The launcher fixes HOST=127.0.0.1, PORT=8789, NODE_ENV=production, CACHE_TYPE=memory, PUBLIC_URL and CORS_ORIGIN to the loopback URL, and STREMIO_ADDON=false and MCP_ENABLED=false. Until the key and opt-in are present it retains the existing private service. No additional Redis service is required. After a provider grant and module review, configure SOL_OMSS_PROVIDERS, SOL_OMSS_MEDIA_HOSTS and SOL_CINEPRO_TMDB_IDS for the approved scope. CinePro's responseId and degraded health status are supported. Degraded health confirms an answering backend with no providers, not working media. For HLS playback SOL prefers native browser support and otherwise loads the pinned hls.js browser build.
 
 SOL reads the nine public Malayalam movie feeds published by [Nuvio Regional Catalog](https://github.com/RohithSelvaraj/Nuvio-Regional-Catalog), with data and artwork from TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB. SOL uses the published metadata feeds for noncommercial discovery and lists both sources in its catalogue credits. It does not copy the upstream add-on code.

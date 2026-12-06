@@ -3,6 +3,7 @@ import {createServer} from 'node:http';
 import {fileURLToPath} from 'node:url';
 
 const base='http://127.0.0.1:8789';
+const catalogueProbe={title:'Premalu',tmdbId:'1149791'};
 const movieId=/^[1-9]\d{0,11}$/;
 const nameId=/^[\w-]{1,80}$/;
 const qualities=new Map([['4K','2160p'],['FHD','1080p'],['HD','720p'],['SD','480p']]);
@@ -75,6 +76,7 @@ export function privateOmssServer({token,entries}){
 export function omssAdapter({config=omssConfig(),token=process.env.SOL_OMSS_TOKEN,request=fetch,now=Date.now,
   native=process.env.SOL_CINEPRO_ACTIVE==='1',nativeIds=csv(process.env.SOL_CINEPRO_TMDB_IDS)}={}){
   const cache=new Map();
+  let sourceCheck;
   const ids=native?new Set([...nativeIds].filter(id=>movieId.test(id)&&config.providers.size)):new Set(config.entries.keys());
   let active=0;
   async function get(path){
@@ -113,7 +115,34 @@ export function omssAdapter({config=omssConfig(),token=process.env.SOL_OMSS_TOKE
        ['degraded','operational'].includes(result.status))return result.status;
     return !native&&result?.status==='ok'?'ok':'unavailable';
   }
+  async function checkSourceRoute(status){
+    if(!native||status!=='degraded')return {status:'not_checked'};
+    if(sourceCheck?.until>now())return sourceCheck.value;
+    const value=(async()=>{
+      const result={...catalogueProbe,status:'unavailable'};
+      try{
+        const response=await request(base+'/v1/movies/'+catalogueProbe.tmdbId+'?platform=web',{
+          redirect:'error',signal:AbortSignal.timeout(6000),
+          headers:{Accept:'application/json; charset=utf-8'}
+        });
+        result.httpStatus=response.status;
+        const error=(await response.json())?.error;
+        if(response.status===404&&error?.code==='NO_SOURCES_AVAILABLE'&&error.details?.providersChecked===0){
+          return {...result,status:'no_registered_providers',omssCode:'NO_SOURCES_AVAILABLE',providersChecked:0};
+        }
+        if(response.status===400&&error?.code==='INVALID_TMDB_ID'){
+          return {...result,status:'tmdb_validation_failed',omssCode:'INVALID_TMDB_ID'};
+        }
+      }catch(error){
+        if(error.name==='TimeoutError')result.status='timeout';
+      }
+      return result;
+    })();
+    sourceCheck={value,until:now()+5*60*1000};
+    return value;
+  }
   return {configured:native||Boolean(token),ids,lookup,native,health,
+    checkSourceRoute,
     ready:async()=>await health()!=='unavailable',
     enabled:native?[]:[...new Set([...config.entries.values()].flatMap(entry=>normalize(entry,config.providers,config.hosts).sources.map(s=>s.provider)))]};
 }
