@@ -33,7 +33,8 @@ export function setupDiscovery({api,selectFeature,restoreHome,renderRows,onProvi
     navigation.replaceChildren();
     for(const name of ['All',...available.map(([label])=>label)]){
       const button=document.createElement('button');button.type='button';
-      button.textContent=name;button.setAttribute('aria-pressed',String(name===selection || name==='All'&&!available.some(([label])=>label===selection)));
+      button.textContent=regional?available.find(([key])=>key===name)?.[1]||name:name;
+      button.setAttribute('aria-pressed',String(name===selection || name==='All'&&!available.some(([label])=>label===selection)));
       button.onclick=()=>{selection=name;sessionStorage.setItem('sol-discovery-category',name);update();navigation.querySelector('[aria-pressed=true]')?.focus();};
       navigation.append(button);
     }
