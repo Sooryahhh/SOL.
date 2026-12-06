@@ -50,6 +50,10 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
  }
  if(req.method==='GET'&&path==='/api/movies')return send(200,movies);
  if(req.method==='GET'&&path==='/health')return send(200,{ok:true});
+ if(req.method==='GET'&&path==='/ready'){
+   const ready = await provider.ready();
+   return send(ready ? 200 : 503, {ready});
+ }
  if(req.method==='GET'&&path==='/health/streaming'){
    const diagnostics=await provider.diagnostics?.()??{provider:'unconfigured',upstream:'not_checked',catalogue:'not_checked',streaming:'unverified'};
    return send(200,{server:'ok',directCatalogue:catalog.size,...diagnostics});
@@ -74,4 +78,15 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
  }catch{return send(400,{error:'Invalid request'});}
  });
 }
-if(process.argv[1]===fileURLToPath(import.meta.url)){const movies=JSON.parse(process.env.SOL_CATALOG_JSON || await readFile(new URL('catalog.json',import.meta.url),'utf8'));createApp({movies}).listen(Number(process.env.PORT??4000),process.env.HOST??'127.0.0.1',()=>console.log('Sol Web listening on port '+(process.env.PORT??4000)));}
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const movies = JSON.parse(process.env.SOL_CATALOG_JSON || await readFile(new URL('catalog.json',import.meta.url),'utf8'));
+  const server = createApp({movies});
+  const port = Number(process.env.PORT ?? 4000);
+  server.listen(port, process.env.HOST ?? '127.0.0.1', () => console.log('Sol Web listening on port '+port));
+  function drain() {
+    server.close();
+    setTimeout(() => server.closeAllConnections(), 5000).unref();
+  }
+  process.once('SIGTERM', drain);
+  process.once('SIGINT', drain);
+}

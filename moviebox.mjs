@@ -109,5 +109,21 @@ export function movieBox(request = fetch, configuredOrigin = process.env.MOVIEBO
     if(!latest||Date.now()-latest.at>60000)latest={at:Date.now(),value:probe()};
     return latest.value;
   }
-  return { ...catalogue(json), stream, diagnostics };
+  // This route reports compiled-in providers without querying the media upstream.
+  let pendingReadiness;
+  async function ready() {
+    if (!origin) return !internal && process.env.SOL_EMBEDDED_PROVIDER !== '1';
+    if (!pendingReadiness) {
+      pendingReadiness = (async () => {
+        const response = await request(new URL('/api/providers', origin), {
+          headers: providerHeaders(), redirect: 'error', signal: AbortSignal.timeout(1800)
+        });
+        if (!response.ok) { await response.body?.cancel(); return false; }
+        const entries = await response.json();
+        return Array.isArray(entries) && entries.some(entry => entry?.id === 'moviebox');
+      })().catch(() => false).finally(() => { pendingReadiness = undefined; });
+    }
+    return pendingReadiness;
+  }
+  return { ...catalogue(json), stream, diagnostics, ready };
 }

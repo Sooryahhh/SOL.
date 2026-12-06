@@ -3,5 +3,12 @@ services:
     name: sol-web-cinema
     runtime: docker
     plan: free
+    region: singapore
+    repo: https://github.com/Sooryahhh/SOL.
+    branch: main
+    dockerfilePath: ./Dockerfile.render
+    envVars:
+      - key: SOL_RELEASE_IMAGE
+        sync: false
     autoDeployTrigger: commit
-    healthCheckPath: /health
+    healthCheckPath: /ready

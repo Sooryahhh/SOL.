@@ -1,0 +1,3 @@
+# The existing Docker service pulls the reviewed release by registry digest.
+ARG SOL_RELEASE_IMAGE
+FROM ${SOL_RELEASE_IMAGE}

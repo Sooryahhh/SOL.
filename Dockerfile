@@ -13,8 +13,20 @@ ENV HOST=0.0.0.0 NODE_ENV=production
 USER node
 CMD ["bash","start-cloud.sh"]
 
-FROM sol-base AS unified
+FROM sol-base AS bundled
 COPY --from=moviebox-build /moviebox/target/release/moviebox-web /usr/local/bin/moviebox-web
 ENV SOL_EMBEDDED_PROVIDER=1 MBW_ADDR=127.0.0.1:8787 MBW_CONFIG_CACHE=/tmp/sol-moviebox/provider.json
 
-FROM sol-base AS production
+FROM bundled AS unified
+USER root
+ADD https://github.com/krallin/tini/releases/download/v0.19.0/tini-static-amd64 /usr/bin/tini
+RUN echo 'c5b0666b4cb676901f90dfcb37106783c5fe2077b04590973b885950611b30ee  /usr/bin/tini' | sha256sum -c - && chmod 0555 /usr/bin/tini
+COPY start-cloud.sh healthcheck.mjs server.mjs moviebox.mjs ./
+RUN chmod 0444 start-cloud.sh healthcheck.mjs server.mjs moviebox.mjs
+USER node
+ENTRYPOINT ["/usr/bin/tini","--"]
+CMD ["bash","start-cloud.sh"]
+HEALTHCHECK --interval=20s --timeout=4s --start-period=40s --retries=3 CMD ["node","healthcheck.mjs"]
+
+FROM unified AS production
+ENV SOL_EMBEDDED_PROVIDER=0
