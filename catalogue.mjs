@@ -1,4 +1,4 @@
-﻿export function catalogue(request) {
+export function catalogue(request, provider='moviebox') {
   const cache = new Map();
   function cached(key,ttl,load) {
     const found=cache.get(key);
@@ -27,7 +27,7 @@
     const release=row.release_date??fallback.release_date;
     const rating=row.imdb_rating??row.rating??fallback.imdb_rating;
     return {
-      id:'moviebox:'+id,title:title.slice(0,240),
+      id:provider+':'+id,title:title.slice(0,240),
       description:typeof row.description==='string'?row.description.slice(0,1500):undefined,
       year:Number.isInteger(year)&&year>=1880&&year<=2100?year:undefined,
       release_date:typeof release==='string'&&/^\d{4}-\d\d-\d\d$/.test(release)?release:undefined,
@@ -46,7 +46,7 @@
     return cached('detail:'+id,600000,()=>new Promise((resolve,reject)=>{
       const run=()=>{
         running++;
-        request(url('/api/details',{id,p:'moviebox'})).then(resolve,reject).finally(()=>{
+        request(url('/api/details',{id,p:provider})).then(resolve,reject).finally(()=>{
           running--;pending.shift()?.();
         });
       };
@@ -67,9 +67,13 @@
     });
   }
   async function search(q) {
-    const rows=await cached('search:'+q,90000,()=>request(url('/api/search',{q,p:'moviebox'})));
+    const rows=await cached('search:'+q,90000,()=>request(url('/api/search',{q,p:provider})));
     if(!Array.isArray(rows))throw Error('Invalid search response');
-    return [...new Map(rows.map(row=>normalize(row)).filter(Boolean).map(movie=>[movie.id,movie])).values()];
+    const unique=new Map();
+    for(const row of rows)if(normalize(row))unique.set(row.id.value,row);
+    return Promise.all([...unique.values()].slice(0,32).map(async row=>{
+      try{return normalize(await detail(row),row)||normalize(row);}catch{return normalize(row);}
+    }));
   }
   async function available(id) {
     return cached('availability:'+id,45000,async()=>{

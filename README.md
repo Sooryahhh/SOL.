@@ -1,4 +1,4 @@
-﻿# SOL Web
+# SOL Web
 
 SOL runs as a public HTTPS website. Film rooms use a six-digit admitting code and separate host authorization. The hosted catalogue starts empty until an authorized source is configured.
 
@@ -16,6 +16,10 @@ The existing sol-web-cinema service uses the free Docker plan in Singapore and f
 - Set TURN_URL and TURN_SECRET for a TURN service that issues time-limited credentials. STUN is enabled by default and can be overridden with STUN_URL. Live cross-network calling depends on participants' networks and relay availability.
 
 ## Health and limits
+
+The Video Player provider list is the intersection of the embedded adapter's advertised providers and the server-side SOL_ALLOWED_PROVIDERS list. Hosted instances default to an empty list. Enable only the provider IDs named in a verified grant: moviebox, fourkhdhub, dramachi, bdix_circleftp or bdix_dhakaflix. The pinned adapter only exposes homepage rows for MovieBox. Other enabled providers use Search. Only configure SOL_SUBTITLE_HOSTS for approved HTTPS WebVTT hosts. The pinned adapter exposes external captions for MovieBox, and SOL serves those through an admitted room.
+
+MovieBox Web's README documents self-hosting and describes the client as MIT-licensed. Its software terms and MovieBox-TUI's MIT/Apache-2.0 licenses do not license any upstream catalogue, artwork, or film. The README warns of possible MovieBox VPS restrictions and Bangladeshi ISP requirements for the two BDIX sources. Provider discovery proves adapter support only. A provider denial, an empty title result and an unsupported format are separate outcomes. Record live cloud evidence after approval before attributing a failure to datacenter routing.
 
 /health reports SOL process liveness. Docker and Render use /ready. Enabled provider readiness checks the authenticated /api/providers route for the MovieBox adapter, with a bounded timeout and no media lookup. A dependency failure returns HTTP 503. /health/streaming separately reports catalogue diagnostics. After approval verify an authorized title from the Render service, HTTP 206 seeking, and synchronized two-viewer playback. Record the observed upstream response before diagnosing any datacenter restriction.
 

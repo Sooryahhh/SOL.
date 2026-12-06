@@ -3,12 +3,16 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 const localOrigin = 'http://127.0.0.1:8787';
+const supported = new Set(['moviebox','fourkhdhub','dramachi','bdix_circleftp','bdix_dhakaflix']);
 
 export function movieBox(request = fetch, configuredOrigin = process.env.MOVIEBOX_ORIGIN || process.env.MOVIEBOX_BASE_URL) {
   const hosted = process.env.NODE_ENV === 'production';
   const approved = process.env.SOL_PROVIDER_AUTHORIZED === '1';
   const origin = hosted && !approved ? null : configuredOrigin || (hosted ? null : localOrigin);
   const internal = hosted && process.env.SOL_EMBEDDED_PROVIDER === '1' && origin === localOrigin;
+  const allowed = new Set((process.env.SOL_ALLOWED_PROVIDERS ?? (hosted ? '' : 'moviebox'))
+    .split(',').map(value=>value.trim()).filter(value=>supported.has(value)));
+  const catalogues = new Map();
   if (origin) {
     const url = new URL(origin);
     if (url.username || url.password || url.pathname !== '/' || url.search || url.hash ||
@@ -36,6 +40,66 @@ export function movieBox(request = fetch, configuredOrigin = process.env.MOVIEBO
     return response.json();
   }
 
+  async function providers() {
+    if (!origin || !allowed.size) return [];
+    const entries = await json('/api/providers');
+    return entries.filter(entry=>allowed.has(entry?.id) && typeof entry.label==='string')
+      .map(({id,label})=>({id,label,homepage:id==='moviebox'}));
+  }
+  function forProvider(id='moviebox') {
+    requireOrigin();
+    if (!allowed.has(id)) throw Object.assign(Error('This provider is not authorized for SOL.'), {code:'PROVIDER_NOT_AUTHORIZED'});
+    if (!catalogues.has(id)) catalogues.set(id,catalogue(json,id));
+    return catalogues.get(id);
+  }
+  async function releases(movieId) {
+    const [p,id]=movieId.split(':');
+    forProvider(p);
+    return json('/api/streams?' + new URLSearchParams({id,p}));
+  }
+  const qualityOf = entry => typeof entry.quality==='string' && /^\d{3,4}p$/i.test(entry.quality) ? entry.quality.toLowerCase() : '';
+  const browserCandidate = entry => (entry.rel || entry.url)
+    && !/\.(mkv|mpd|avi|m3u8|ts)(?:[?#]|$)/i.test(entry.filename || entry.url || '');
+  async function options(id) {
+    const entries=await releases(id);
+    const candidates=entries.filter(browserCandidate);
+    return {playable:candidates.length>0, qualities:[...new Set(candidates.map(qualityOf).filter(Boolean))],
+      reason:candidates.length?null:entries.length?'unsupported_format':'title_unavailable'};
+  }
+  async function captions(movie) {
+    const [p,id]=movie.id.split(':');
+    forProvider(p);
+    if(p!=='moviebox'||!process.env.SOL_SUBTITLE_HOSTS)return [];
+    const hosts=process.env.SOL_SUBTITLE_HOSTS.split(',').map(host=>host.trim().toLowerCase());
+    const entries=await json('/api/subs?' + new URLSearchParams({id}));
+    return entries.filter(entry=>{
+      try{
+        const url=new URL(entry.url);
+        return url.protocol==='https:'&&!url.port&&!url.username&&!url.password&&hosts.includes(url.hostname)
+          && /\.vtt$/i.test(url.pathname)&&typeof entry.name==='string';
+      }catch{return false;}
+    }).slice(0,16);
+  }
+  async function caption(movie,index) {
+    const track=(await captions(movie))[index];
+    if(!track)return null;
+    const response=await request(new URL(track.url),{redirect:'error',signal:AbortSignal.timeout(4000)});
+    if(!response.ok||!response.body){await response.body?.cancel();return null;}
+    const reader=response.body.getReader();
+    const chunks=[];
+    let size=0;
+    try{
+      for(;;){
+        const {done,value}=await reader.read();
+        if(done)break;
+        size+=value.byteLength;
+        if(size>512*1024){await reader.cancel();return null;}
+        chunks.push(value);
+      }
+    }finally{reader.releaseLock();}
+    const content=Buffer.concat(chunks).toString('utf8');
+    return /^\uFEFF?WEBVTT(?:[ \t\r\n]|$)/.test(content)?content:null;
+  }
   let active=0;
   const limit=Number(process.env.SOL_STREAM_LIMIT) || 4;
   async function stream(movie, req, res) {
@@ -47,10 +111,10 @@ export function movieBox(request = fetch, configuredOrigin = process.env.MOVIEBO
   }
 
   async function relay(movie, req, res) {
-    const id = movie.id.slice('moviebox:'.length);
-    const streams = await json('/api/streams?' + new URLSearchParams({ id, p: 'moviebox' }));
-    const selected = streams.find(item => item.rel || item.url);
-    if (!selected) throw Error('No movie stream');
+    const id = movie.id.split(':')[1];
+    const streams = await releases(movie.id);
+    const selected = streams.find(item => browserCandidate(item) && (!movie.quality || qualityOf(item)===movie.quality));
+    if (!selected) {res.writeHead(streams.length?415:404);res.end();return;}
     const source = selected.rel ? await json('/api/resolve', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rel: selected.rel, sid: id, season: 0, episode: 0 })
@@ -73,9 +137,9 @@ export function movieBox(request = fetch, configuredOrigin = process.env.MOVIEBO
       for (const key of ['content-type', 'content-range', 'accept-ranges', 'content-length']) {
         if (response.headers.has(key)) headers[key] = response.headers.get(key);
       }
-      if (response.ok && !/^(video\/|application\/octet-stream)/i.test(headers['content-type'] || '')) {
+      if (response.ok && !/^(video\/(mp4|webm)(?:;|$)|application\/octet-stream(?:;|$))/i.test(headers['content-type'] || '')) {
         await response.body?.cancel();
-        throw Error('Unsupported media');
+        res.writeHead(415);res.end();return;
       }
       if (!response.ok) { await response.body?.cancel(); res.writeHead(response.status === 416 ? 416 : 502,response.status===416&&headers['content-range']?{'Content-Range':headers['content-range']}:{}); res.end(); return; }
       res.writeHead(response.status, headers);
@@ -95,10 +159,11 @@ export function movieBox(request = fetch, configuredOrigin = process.env.MOVIEBO
   }
   async function probe() {
     const result={provider:'unconfigured',upstream:'not_checked',catalogue:'not_checked',streaming:'unverified'};
-    if(!origin)return result;
+    if(!origin||!allowed.size)return result;
     try{await json('/api/version');result.provider='reachable';}
     catch(error){result.provider=reason(error);return result;}
     try{
+      if(!allowed.has('moviebox'))return result;
       const films=await json('/api/home?tab=2&page=0');
       result.upstream='catalogue_response';
       result.catalogue=Array.isArray(films)?films.length?'available':'empty':'invalid_response';
@@ -120,10 +185,11 @@ export function movieBox(request = fetch, configuredOrigin = process.env.MOVIEBO
         });
         if (!response.ok) { await response.body?.cancel(); return false; }
         const entries = await response.json();
-        return Array.isArray(entries) && entries.some(entry => entry?.id === 'moviebox');
+        return Array.isArray(entries) && allowed.size>0 && [...allowed].every(id=>entries.some(entry => entry?.id === id));
       })().catch(() => false).finally(() => { pendingReadiness = undefined; });
     }
     return pendingReadiness;
   }
-  return { ...catalogue(json), stream, diagnostics, ready };
+  return {page:(page,p='moviebox')=>{const api=forProvider(p);return p==='moviebox'?api.page(page):Promise.resolve({films:[],nextPage:null});},
+    search:(q,p)=>forProvider(p).search(q), providers, options, captions, caption, stream, diagnostics, ready};
 }

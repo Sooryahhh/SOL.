@@ -1,4 +1,20 @@
 import {categories,setupDiscovery} from './discovery.js';
+
+async function attachProviderCaptions(player,url) {
+  player.querySelectorAll('track[data-provider]').forEach(track=>track.remove());
+  if(!/^\/api\/rooms\/[a-f0-9]{48}\/video$/.test(url))return;
+  const endpoint=url.replace(/video$/,'captions');
+  try{
+    const tracks=await api(endpoint);
+    if(player.getAttribute('src')!==url)return;
+    for(const {label,index} of tracks){
+      const track=document.createElement('track');
+      track.kind='captions';track.label=label;track.dataset.provider='';
+      track.src=endpoint+'?track='+index;
+      player.append(track);
+    }
+  }catch{}
+}
 import {setupLobby,setupTheatre,saveAdmission} from './theatre.js';
 const $=id=>document.getElementById(id),video=$('video');
 const api=async(path,body,host)=>{const r=await fetch(path,{...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json',...(host?{Authorization:'Bearer '+host}:{})},body:JSON.stringify(body)})});const data=await r.json();if(!r.ok)throw Error(data.error||'Request failed');return data;};
@@ -7,7 +23,7 @@ const id=new URLSearchParams(location.search).get('room');
 if(!id) setupHome();
 else{const base='/api/rooms/'+encodeURIComponent(id),host=sessionStorage.getItem('host:'+id);setupTheatre(id,host);let enabled=false,latest=null,polling=false,sending=false,epoch=0; $('library').hidden=true;$('room').hidden=false;for(const x of ['toggle','back','forward'])$(x).disabled=!host;
 function sync(){if(!latest||!enabled||video.readyState<1)return;const target=latest.position+(latest.playing?(performance.now()-latest.received)/1000:0);if(Number.isFinite(video.duration)&&target>=video.duration){video.pause();return;}if(Math.abs(video.currentTime-target)>1.2)video.currentTime=target;if(latest.playing&&video.paused)video.play().catch(()=>{$('status').textContent='Tap Enable playback to allow browser playback';enabled=false;});else if(!latest.playing&&!video.paused)video.pause();}
-async function poll(){if(polling||sending)return;polling=true;try{const revision=epoch,start=performance.now(),s=await api(base);if(sending||revision!==epoch)return;latest={...s,position:s.position+(s.playing?(performance.now()-start)/2000:0),received:performance.now()};if(!video.getAttribute('src')){video.src=s.movie.url;$('title').textContent=s.movie.title;}sync();$('status').textContent=(host?'Host':'Guest')+' · '+(s.playing?'Playing':'Paused')+' · '+(enabled?'Sync enabled':'Tap Enable playback');$('messages').replaceChildren(...s.messages.map(m=>{const p=document.createElement('p');p.textContent=m.name+': '+m.text;return p;}));}catch(e){$('status').textContent='Reconnecting?';fail(e);}finally{polling=false;}}
+async function poll(){if(polling||sending)return;polling=true;try{const revision=epoch,start=performance.now(),s=await api(base);if(sending||revision!==epoch)return;latest={...s,position:s.position+(s.playing?(performance.now()-start)/2000:0),received:performance.now()};if(!video.getAttribute('src')){video.src=s.movie.url;attachProviderCaptions(video,s.movie.url);$('title').textContent=s.movie.title;}sync();$('status').textContent=(host?'Host':'Guest')+' · '+(s.playing?'Playing':'Paused')+' · '+(enabled?'Sync enabled':'Tap Enable playback');$('messages').replaceChildren(...s.messages.map(m=>{const p=document.createElement('p');p.textContent=m.name+': '+m.text;return p;}));}catch(e){$('status').textContent='Reconnecting?';fail(e);}finally{polling=false;}}
 $('enable').onclick=async()=>{try{await video.play();enabled=true;sync();}catch(e){fail(e);}};video.addEventListener('loadedmetadata',sync);video.addEventListener('error',()=>fail(Error('Browser could not play this source. Check availability and codec.')));
 async function control(playing,position){if(!host||sending||!latest)return;sending=true;epoch++;try{const s=await api(base+'/control',{playing,position},host);latest={...s,received:performance.now()};sync();}catch(e){fail(e);}finally{sending=false;}}
 const cinema = $('cinema'), deck = $('deck'), seek = $('seek');
@@ -307,20 +323,23 @@ function setupHome() {
     try{await submitJoin(event);}finally{submit.disabled=false;submit.textContent='Join room';}
   };
   function directSource(movie) { return /^https:\/\//i.test(movie.url||''); }
-  function playable(movie) { return directSource(movie)||movie.id.startsWith('moviebox:'); }
+  const providerSearch=(title,p)=>'/api/moviebox/search?'+new URLSearchParams({q:title,...(p?{p}:{})});
+  function playable(movie) { return directSource(movie)||movie.id.includes(':'); }
   async function launch(movie,party) {
     const status=searchDialog.open?$('search-status'):$('home-status');
     const revision=++soloRevision;
-    if(movie.id.startsWith('moviebox:')){
+    let quality;
+    if(movie.id.includes(':')){
       try{
         let availability;
         try{availability=await api('/api/moviebox/availability?id='+encodeURIComponent(movie.id));}
         catch(error){
           if(error.message!=='Film unavailable')throw error;
-          await api('/api/moviebox/search?q='+encodeURIComponent(movie.title));
+          await api(providerSearch(movie.title,movie.id.split(':')[0]));
           availability=await api('/api/moviebox/availability?id='+encodeURIComponent(movie.id));
         }
-        if(!availability.playable)throw Error('MovieBox has no playable stream for this film.');
+        if(!availability.playable)throw Error(availability.reason==='unsupported_format'?'This title uses an unsupported video format.':'No stream is available for this title.');
+        quality=availability.qualities?.includes(movie.preferredQuality)?movie.preferredQuality:undefined;
       }catch(error){
         (details.open?$('details-description'):status).textContent=error.message;return;
       }
@@ -335,12 +354,12 @@ function setupHome() {
     }
     try {
       let room;
-      try { room=await api('/api/rooms',{movie:movie.id}); }
+      try { room=await api('/api/rooms',{movie:movie.id,quality}); }
       catch(error) {
-        if(!movie.id.startsWith('moviebox:')||error.message!=='Unknown movie')throw error;
-        const results=await api('/api/moviebox/search?q='+encodeURIComponent(movie.title));
+        if(!movie.id.includes(':')||error.message!=='Unknown movie')throw error;
+        const results=await api(providerSearch(movie.title,movie.id.split(':')[0]));
         if(!results.some(result=>result.id===movie.id))throw Error('This saved film is currently unavailable.');
-        room=await api('/api/rooms',{movie:movie.id});
+        room=await api('/api/rooms',{movie:movie.id,quality});
       }
       if(party) { saveAdmission(room);location.assign('/?room='+room.id); }
       else if(solo.open&&revision===soloRevision)openVideo('/api/rooms/'+room.id+'/video');
@@ -351,7 +370,7 @@ function setupHome() {
     }
   }
   function openVideo(url) {
-    const v=$('solo-video');v.src=url;
+    const v=$('solo-video');v.src=url;attachProviderCaptions(v,url);
     v.onloadedmetadata=()=>{const position=history.get(activeSolo?.id)?.position;if(position&&position<v.duration)v.currentTime=position;};
     v.play().catch(()=>{if(solo.open)$('solo-status').textContent='Press Play to start.';});
   }
@@ -435,7 +454,19 @@ function setupHome() {
     $('details-title').textContent=movie.title;
     $('details-meta').textContent=metadata(movie);
     $('details-description').textContent=movie.description||'';
-    $('details-actions').replaceChildren(...actions(movie));
+    const buttons=$('details-actions');
+    buttons.replaceChildren(...actions(movie));
+    const detailId=movie.id;
+    details.dataset.movie=detailId;
+    if(movie.id.includes(':'))api('/api/moviebox/availability?id='+encodeURIComponent(movie.id)).then(({qualities})=>{
+      if(!details.open||details.dataset.movie!==detailId||!qualities?.length)return;
+      const label=document.createElement('label');
+      label.textContent='Quality ';
+      const picker=document.createElement('select');
+      picker.append(new Option('Auto',''),...qualities.map(value=>new Option(value,value)));
+      picker.onchange=()=>buttons.replaceChildren(label,...actions({...movie,preferredQuality:picker.value}));
+      label.append(picker);buttons.prepend(label);
+    }).catch(()=>{});
     show(details);
   }
   function card(movie) {
@@ -486,14 +517,14 @@ function setupHome() {
   }
   function renderSearch() { $('search-results').replaceChildren(...searchResults.map(card)); }
   async function search(query,revision) {
-    const local=catalogue.filter(movie=>movie.title.toLowerCase().includes(query.toLowerCase()));
+    const local=discovery?.active&&discovery.provider?[]:catalogue.filter(movie=>movie.title.toLowerCase().includes(query.toLowerCase()));
     searchResults=local;renderSearch();
-    $('search-status').textContent='Searching MovieBox…';
+    $('search-status').textContent='Searching provider…';
     if(!local.length){
       for(let i=0;i<4;i++){const skeleton=document.createElement('div');skeleton.className='home-skeleton';$('search-results').append(skeleton);}
     }
     try {
-      const remote=await api('/api/moviebox/search?q='+encodeURIComponent(query));
+      const remote=await api(providerSearch(query,discovery?.active?discovery.provider:undefined));
       if(revision!==searchRevision)return;
       searchResults=[...local,...remote.filter(movie=>!local.some(other=>other.id===movie.id))];
       renderSearch();
@@ -512,7 +543,7 @@ function setupHome() {
   $('moviebox-search').onsubmit=event=>{event.preventDefault();schedule(true);};
   $('search').oninput=()=>schedule();
   window.addEventListener('resize',()=>{for(const rail of $('home-rows').querySelectorAll('.home-carousel'))rail.onscroll();});
-  discovery=setupDiscovery({api,selectFeature,restoreHome:()=>{loadCarousel(catalogue);renderRows();},renderRows});
+  discovery=setupDiscovery({api,selectFeature,onProviderChange:()=>{if(searchDialog.open)schedule(true);},restoreHome:()=>{loadCarousel(catalogue);renderRows();},renderRows});
   function updateHome(movies) {
     catalogue=[...new Map([...catalogue,...movies].map(movie=>[movie.id,movie])).values()];
     if(discovery.active)return;

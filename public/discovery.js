@@ -1,4 +1,4 @@
-﻿const languages=[
+const languages=[
   ['Malayalam','ml','mal'],['Tamil','ta','tam'],['Hindi','hi','hin'],['English','en','eng']
 ];
 const genres=[
@@ -18,12 +18,14 @@ export function categories(films) {
     ...genres.map(([label,...aliases])=>[label,label,films.filter(f=>values(f.genre).some(v=>aliases.includes(v)))])
   ].filter(([, ,movies])=>movies.length);
 }
-export function setupDiscovery({api,selectFeature,restoreHome,renderRows}) {
+export function setupDiscovery({api,selectFeature,restoreHome,renderRows,onProviderChange}) {
   const tab=document.getElementById('video-player-tab'), controls=document.getElementById('discovery-controls');
   const navigation=document.getElementById('discovery-categories'),load=document.getElementById('discovery-more');
   const status=document.getElementById('discovery-status');
+  const picker=document.getElementById('discovery-provider');
   const films=new Map();
-  let page=0,loading=false,active=false,selection=sessionStorage.getItem('sol-discovery-category')||'All';
+  let page=null,loading=false,active=false,selection=sessionStorage.getItem('sol-discovery-category')||'All';
+  let providers, provider, revision=0;
   function update() {
     if(!active)return;
     const all=[...films.values()], available=categories(all);
@@ -38,24 +40,47 @@ export function setupDiscovery({api,selectFeature,restoreHome,renderRows}) {
     const shown=matched?matched[2]:all;
     if(shown.length)selectFeature(shown.find(movie=>movie.backdrop_url)||shown[0]);
     else selectFeature();
-    const rows=matched?[matched]:[['Catalogue','MovieBox Catalogue',all],...available];
+    const rows=matched?[matched]:[['Catalogue',provider?.label||'Catalogue',all],...available];
     renderRows(rows.filter(([, ,movies])=>movies.length).map(([label,title,movies])=>['discovery-'+label.replace(/\W+/g,'-'),title,movies]));
     load.hidden=page===null;
   }
   async function more() {
-    if(loading||page===null)return;
+    if(loading||page===null||!provider?.homepage)return;
+    const request=revision;
     loading=true;load.disabled=true;
     controls.classList.add('loading');
-    status.textContent='Loading MovieBox films…';
+    status.textContent='Loading films…';
     try {
-      const data=await api('/api/moviebox/catalogue?page='+page);
+      const data=await api('/api/moviebox/catalogue?page='+page+'&p='+encodeURIComponent(provider.id));
+      if(request!==revision)return;
       const before=films.size;
       for(const item of data.films)films.set(item.id,item);
       page=films.size===before?null:data.nextPage;
-      status.textContent=films.size?'':'MovieBox returned no films.';
+      status.textContent=films.size?'':'The provider returned no films.';
       update();
-    } catch(error){status.textContent=error.message;}
-    finally{loading=false;load.disabled=false;controls.classList.remove('loading');}
+    } catch(error){if(request===revision)status.textContent=error.message;}
+    finally{if(request===revision){loading=false;load.disabled=false;controls.classList.remove('loading');}}
+  }
+  function choose(id){
+    provider=providers.find(entry=>entry.id===id);
+    if(!provider)return;
+    sessionStorage.setItem('sol-provider',id);
+    revision++;films.clear();loading=false;load.disabled=false;controls.classList.remove('loading');
+    page=provider.homepage?0:null;
+    status.textContent=provider.homepage?'':'Use Search to find films from '+provider.label+'.';
+    update();more();onProviderChange();
+  }
+  picker.onchange=()=>choose(picker.value);
+  async function initProviders(){
+    try{
+      providers=await api('/api/moviebox/providers');
+      picker.replaceChildren(...providers.map(entry=>new Option(entry.label,entry.id)));
+      picker.parentElement.hidden=!providers.length;
+      if(!providers.length){page=null;status.textContent='No cloud media providers are enabled.';update();return;}
+      const saved=sessionStorage.getItem('sol-provider');
+      picker.value=providers.some(entry=>entry.id===saved)?saved:providers[0].id;
+      choose(picker.value);
+    }catch(error){page=null;status.textContent=error.message;update();}
   }
   function route() {
     const next=location.hash==='#video-player';
@@ -63,11 +88,11 @@ export function setupDiscovery({api,selectFeature,restoreHome,renderRows}) {
     active=next;controls.hidden=!active;
     tab.toggleAttribute('aria-current',active);
     document.querySelector('.home-links a[href="#library"]').toggleAttribute('aria-current',!active);
-    if(active){update();if(!films.size)more();}
+    if(active){update();if(!providers)initProviders();else if(!films.size)more();}
     else {load.hidden=true;restoreHome();}
   }
   load.onclick=more;
   window.addEventListener('hashchange',route);
   route();
-  return {get active(){return active;},refresh:update,find:id=>films.get(id)};
+  return {get active(){return active;},get provider(){return provider?.id;},refresh:update,find:id=>films.get(id)};
 }

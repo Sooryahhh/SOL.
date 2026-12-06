@@ -5,6 +5,12 @@ import {randomBytes,timingSafeEqual} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 const secret=()=>randomBytes(24).toString('hex');
+function providerFailure(send,error,message) {
+ if(error.code==='PROVIDER_NOT_AUTHORIZED')return send(403,{error:error.message,code:'provider_not_authorized'});
+ if(error.code==='PROVIDER_UNCONFIGURED')return send(503,{error:error.message,code:'provider_unconfigured'});
+ if([401,403,429].includes(error.providerStatus))return send(502,{error:'Provider returned HTTP '+error.providerStatus+'.',code:'provider_http_'+error.providerStatus});
+ return send(503,{error:message,code:'provider_unavailable'});
+}
 export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMembership=process.env.NODE_ENV==='production'}={}){
  const results = new Map();
  const rooms=new Map(); const catalog=new Map(movies.map(m=>[m.id,m]));
@@ -27,26 +33,30 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
      if(results.size>5000)results.delete(results.keys().next().value);
    }
  }
+ if(req.method==='GET'&&path==='/api/moviebox/providers'){
+   try{return send(200,await provider.providers());}
+   catch(error){return providerFailure(send,error,'Provider list unavailable.');}
+ }
  if(req.method==='GET' && path==='/api/moviebox/catalogue'){
    const page=Number(u.searchParams.get('page')??0);
    if(!Number.isInteger(page)||page<0||page>30)return send(400,{error:'Invalid catalogue page'});
    try {
-     const data=await provider.page(page);
+     const data=await provider.page(page,u.searchParams.get('p')??undefined);
      remember(data.films);
      return send(200,{...data,nextPage:page===30?null:data.nextPage});
-   } catch(error) { return send(503,{error:['MOVIEBOX_OFFLINE','PROVIDER_UNCONFIGURED'].includes(error.code)?error.message:'MovieBox Web could not load its catalogue. Try again shortly.'}); }
+   } catch(error) { return providerFailure(send,error,'Provider catalogue unavailable.'); }
  }
  if(req.method==='GET' && path==='/api/moviebox/availability'){
    const movie=u.searchParams.get('id');
-   if(!/^moviebox:[\w-]{1,128}$/.test(movie||'')||!results.has(movie))return send(404,{error:'Film unavailable'});
-   try{return send(200,{playable:await provider.available(movie)});}
-   catch{return send(503,{error:'MovieBox could not check the stream.'});}
+   if(!results.has(movie))return send(404,{error:'Film unavailable'});
+   try{return send(200,await provider.options(movie));}
+   catch(error){return providerFailure(send,error,'Could not check streams for this title.');}
  }
  if(req.method==='GET' && path==='/api/moviebox/search'){
    const query=(u.searchParams.get('q')||'').trim();
    if(!query||query.length>150)return send(400,{error:'Enter a film title (up to 150 characters).'});
-   try{const films=await provider.search(query);remember(films);return send(200,films);}
-   catch(error){return send(503,{error:['MOVIEBOX_OFFLINE','PROVIDER_UNCONFIGURED'].includes(error.code)?error.message:'MovieBox Web could not complete the search. Try again shortly.'});}
+   try{const films=await provider.search(query,u.searchParams.get('p')??undefined);remember(films);return send(200,films);}
+   catch(error){return providerFailure(send,error,'Provider search unavailable.');}
  }
  if(req.method==='GET'&&path==='/api/movies')return send(200,movies);
  if(req.method==='GET'&&path==='/health')return send(200,{ok:true});
@@ -61,12 +71,22 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
  for(const [id,r] of rooms)if(now()-r.touched>86400000)rooms.delete(id);
  let body={};if(req.method==='POST'){if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']??''))return send(415,{error:'JSON required'});let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>(path.endsWith("/social")?65536:8192))return send(413,{error:'Too large'});}body=JSON.parse(raw);if(!body||typeof body!=='object'||Array.isArray(body))return send(400,{error:'Invalid body'});}
  if(path==='/api/join'&&req.method==='POST')return social.join(req.socket.remoteAddress,body.code,(status,data)=>{if(status===200)setRoomCookie(data.id,data.member);return send(status,data);});
- if(path==='/api/rooms'&&req.method==='POST'){const movie = catalog.get(body.movie) || results.get(body.movie);if(!movie)return send(400,{error:'Unknown movie'});if(rooms.size>=100)return send(503,{error:'Room limit'});const id=secret(),host=secret();rooms.set(id,{movie: catalog.has(body.movie) ? movie : {...movie,url:"/api/rooms/"+id+"/video"},host,playing:false,position:0,at:now(),version:1,messages:[],touched:now()});const room=rooms.get(id);room.code=social.newCode();const admission=social.add(room,true);setRoomCookie(id,admission.member);return send(201,{id,host,...admission});}
- const match=/^\/api\/rooms\/([a-f0-9]{48})(?:\/(control|chat|video|social))?$/.exec(path);if(!match)return send(404,{error:'Not found'});const r=rooms.get(match[1]);if(!r)return send(404,{error:'Room expired or invalid'});
+ if(path==='/api/rooms'&&req.method==='POST'){const movie = catalog.get(body.movie) || results.get(body.movie);if(!movie)return send(400,{error:'Unknown movie'});if(rooms.size>=100)return send(503,{error:'Room limit'});if(body.quality!==undefined&&!/^\d{3,4}p$/.test(body.quality))return send(400,{error:'Invalid quality'});const id=secret(),host=secret();rooms.set(id,{movie: catalog.has(body.movie) ? movie : {...movie,quality:body.quality,url:"/api/rooms/"+id+"/video"},host,playing:false,position:0,at:now(),version:1,messages:[],touched:now()});const room=rooms.get(id);room.code=social.newCode();const admission=social.add(room,true);setRoomCookie(id,admission.member);return send(201,{id,host,...admission});}
+ const match=/^\/api\/rooms\/([a-f0-9]{48})(?:\/(control|chat|video|social|captions))?$/.exec(path);if(!match)return send(404,{error:'Not found'});const r=rooms.get(match[1]);if(!r)return send(404,{error:'Room expired or invalid'});
  if(requireMembership && (!match[2] || match[2]==='chat') && !social.isMember(r,req))return send(403,{error:'Join with the room code first.'});
  if(req.method==='POST'&&match[2]==='social')return social.action(r,req,body,send);
- if(req.method==='GET' && match[2]==='video' && r.movie.id.startsWith('moviebox:')){
+ if(req.method==='GET' && ['video','captions'].includes(match[2]) && r.movie.id.includes(':')){
    if(requireMembership && !social.isMember(r,req))return send(403,{error:'Join the room to play this film.'});
+   if(match[2]==='captions'){
+     try{
+       const index=u.searchParams.get('track');
+       if(index===null)return send(200,(await provider.captions(r.movie)).map(({name},i)=>({label:name.slice(0,80),index:i})));
+       if(!/^(?:[0-9]|1[0-5])$/.test(index))return send(404,{error:'Caption unavailable'});
+       const caption=await provider.caption(r.movie,Number(index));
+       if(!caption)return send(404,{error:'Caption unavailable'});
+       res.writeHead(200,{'Content-Type':'text/vtt; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(caption);return;
+     }catch(error){return providerFailure(send,error,'Captions unavailable.');}
+   }
    try { await provider.stream(r.movie,req,res); }
    catch { if(!res.headersSent && !res.destroyed) send(502,{error:'MovieBox playback unavailable'}); else res.destroy(); }
    return;
