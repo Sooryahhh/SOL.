@@ -1,3 +1,4 @@
+import {htmlPlayback,setupWatchUrl,youtubePlayback} from './watch-url.js';
 import {categories,setupDiscovery} from './discovery.js';
 
 const nativeHls=Boolean(document.createElement('video').canPlayType('application/vnd.apple.mpegurl'));
@@ -40,6 +41,7 @@ function setMovieSource(player,movie){
         if(data.type===Hls.ErrorTypes.NETWORK_ERROR&&!state.retried){state.retried=true;engine.startLoad();}
         else {clearHls(player);player.dispatchEvent(new Event('error'));}
       });
+      engine.on(Hls.Events.MANIFEST_PARSED,()=>player.dispatchEvent(new CustomEvent('sol-hls-levels',{detail:engine.levels})));
       engine.attachMedia(player);
       engine.loadSource(movie.url);
     }).catch(()=>{
@@ -92,19 +94,100 @@ import {setupLobby,setupTheatre,saveAdmission} from './theatre.js';
 const $=id=>document.getElementById(id),video=$('video');
 const api=async(path,body,host)=>{const r=await fetch(path,{...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json',...(host?{Authorization:'Bearer '+host}:{})},body:JSON.stringify(body)})});const data=await r.json();if(!r.ok)throw Error(data.error||'Request failed');return data;};
 const fail=e=>{$('error').textContent=e.message;};
-const id=new URLSearchParams(location.search).get('room');
-if(!id) setupHome();
-else{const base='/api/rooms/'+encodeURIComponent(id),host=sessionStorage.getItem('host:'+id);setupTheatre(id,host);let enabled=false,latest=null,polling=false,sending=false,epoch=0; $('library').hidden=true;$('room').hidden=false;for(const x of ['toggle','back','forward'])$(x).disabled=!host;
-function sync(){if(!latest||!enabled||video.readyState<1)return;const target=latest.position+(latest.playing?(performance.now()-latest.received)/1000:0);if(Number.isFinite(video.duration)&&target>=video.duration){video.pause();return;}if(Math.abs(video.currentTime-target)>1.2)video.currentTime=target;if(latest.playing&&video.paused)video.play().catch(()=>{$('status').textContent='Tap Enable playback to allow browser playback';enabled=false;});else if(!latest.playing&&!video.paused)video.pause();}
-async function poll(){if(polling||sending)return;polling=true;try{const revision=epoch,start=performance.now(),s=await api(base);if(sending||revision!==epoch)return;latest={...s,position:s.position+(s.playing?(performance.now()-start)/2000:0),received:performance.now()};if(video.dataset.source!==s.movie.url){setMovieSource(video,s.movie);$('title').textContent=s.movie.title;}sync();$('status').textContent=(host?'Host':'Guest')+' · '+(s.playing?'Playing':'Paused')+' · '+(enabled?'Sync enabled':'Tap Enable playback');$('messages').replaceChildren(...s.messages.map(m=>{const p=document.createElement('p');p.textContent=m.name+': '+m.text;return p;}));}catch(e){$('status').textContent='Reconnecting?';fail(e);}finally{polling=false;}}
-$('enable').onclick=async()=>{try{await video.play();enabled=true;sync();}catch(e){fail(e);}};video.addEventListener('loadedmetadata',sync);video.addEventListener('error',()=>fail(Error('Browser could not play this source. Check availability and codec.')));
-async function control(playing,position){if(!host||sending||!latest)return;sending=true;epoch++;try{const s=await api(base+'/control',{playing,position},host);latest={...s,received:performance.now()};sync();}catch(e){fail(e);}finally{sending=false;}}
+const params=new URLSearchParams(location.search);
+const id=params.get('room');
+let soloUrl;
+if(!id&&params.get('watch')==='1'){
+  try{soloUrl=JSON.parse(sessionStorage.getItem('sol-solo-url'));}catch{}
+}
+if(!id&&!soloUrl) setupHome();
+else{
+const base='/api/rooms/'+encodeURIComponent(id),host=id&&sessionStorage.getItem('host:'+id);
+const canControl=Boolean(host||soloUrl),stage=$('stage');
+let enabled=false,latest=null,polling=false,sending=false,epoch=0,sourceKey,commandUntil=0,seekVersion;
+const html=htmlPlayback(video,{load:movie=>setMovieSource(video,movie),destroy:()=>clearHls(video)});
+const embedded=youtubePlayback($('youtube-screen'),{
+  onReady:()=>{playback();timeline();if(soloUrl)$('status').textContent='Press Play in YouTube';else sync();},
+  onState:()=>{playback();timeline();},onError:fail
+});
+let player=html;
+if(id)setupTheatre(id,host);
+else{
+  document.body.classList.add('in-theatre','watch-solo');
+  $('leave').onclick=()=>{player.destroy();sessionStorage.removeItem('sol-solo-url');location.assign('/#watch-url');};
+}
+$('library').hidden=true;$('room').hidden=false;
+for(const name of ['toggle','back','forward'])$(name).disabled=!canControl;
+window.addEventListener('pagehide',event=>{if(!event.persisted)player.destroy();});
+function loadRoomSource(movie){
+  const key=movie.youtubeId||movie.url;
+  if(sourceKey===key)return;
+  sourceKey=key;
+  const usesYoutube=movie.format==='youtube';
+  player.destroy();player=usesYoutube?embedded:html;
+  $('title').textContent=movie.title;
+  $('youtube-screen').hidden=!usesYoutube;
+  stage.classList.toggle('youtube-stage',usesYoutube);
+  stage.classList.toggle('url-media',movie.kind==='url'||Boolean(soloUrl));
+  video.hidden=usesYoutube;
+  player.load(movie);
+}
+function sync(){
+  if(soloUrl||!latest||!enabled||!player.isReady())return;
+  const state=player.getPlaybackState(),duration=player.getDuration();
+  if(state==='buffering')return;
+  const target=latest.position+(latest.playing?(performance.now()-latest.received)/1000:0);
+  if(duration>0&&Number.isFinite(duration)&&target>=duration){player.pause();return;}
+  if(duration>0&&Number.isFinite(duration)&&Math.abs(player.getCurrentTime()-target)>(player===embedded?3:1.2)&&
+     (player!==embedded||seekVersion!==latest.version||state==='playing')){
+    player.seek(target);seekVersion=latest.version;
+  }
+  if(player===embedded&&performance.now()<commandUntil)return;
+  if(latest.playing&&state!=='playing'){
+    if(player===embedded)commandUntil=performance.now()+2500;
+    player.play().catch(()=>{$('status').textContent='Tap Enable playback';enabled=false;});
+  }else if(!latest.playing&&state==='playing'){
+    if(player===embedded)commandUntil=performance.now()+1500;
+    player.pause();
+  }
+}
+async function poll(){
+  if(!id||polling||sending)return;
+  polling=true;
+  try{
+    const revision=epoch,start=performance.now(),s=await api(base);
+    if(sending||revision!==epoch)return;
+    latest={...s,position:s.position+(s.playing?(performance.now()-start)/2000:0),received:performance.now()};
+    loadRoomSource(s.movie);sync();
+    if(player===embedded){timeline();playback();}
+    $('status').textContent=(host?'Host':'Guest')+' · '+(s.playing?'Playing':'Paused')+' · '+(enabled?'Sync enabled':'Tap Enable playback');
+    $('messages').replaceChildren(...s.messages.map(m=>{const p=document.createElement('p');p.textContent=m.name+': '+m.text;return p;}));
+  }catch(e){$('status').textContent='Reconnecting…';fail(e);}finally{polling=false;}
+}
+$('enable').onclick=async()=>{
+  if(!player.isReady()&&player===embedded){fail(Error('Wait for YouTube to load, then try again.'));return;}
+  try{await player.play();enabled=true;commandUntil=0;sync();}catch(e){fail(e);}
+};
+video.addEventListener('loadedmetadata',sync);
+video.addEventListener('error',()=>{
+  const errors={2:'The video connection failed. The link may have expired or the host may block playback.',
+    3:'This browser cannot decode the video. Try a compatible MP4 or WebM file.',
+    4:'The source could not load. Check the direct link, permission and video format.'};
+  fail(Error(errors[video.error?.code]||'The stream could not load. Check expiry and cross-origin playback permissions.'));
+});
+for(const event of ['playing','canplay'])video.addEventListener(event,()=>{$('error').textContent='';});
+async function control(playing,position){
+  if(!host||sending||!latest)return;
+  sending=true;epoch++;
+  try{const s=await api(base+'/control',{playing,position},host);latest={...s,received:performance.now()};sync();}
+  catch(e){fail(e);}finally{sending=false;}
+}
 const cinema = $('cinema'), deck = $('deck'), seek = $('seek');
 let dragging = false, pointerDown = false, overControls = false, keyboardFocus = false, idleTimer;
 function reveal() {
   clearTimeout(idleTimer);
   cinema.classList.remove('idle');
-  if (!video.paused && !video.ended && !pointerDown && !overControls && !keyboardFocus) {
+  if (player.getPlaybackState()==='playing' && !pointerDown && !overControls && !keyboardFocus) {
     idleTimer = setTimeout(() => cinema.classList.add('idle'), 3000);
   }
 }
@@ -135,7 +218,7 @@ video.onpointerup = event => {
   const direction = event.clientX < rect.left + rect.width/2 ? -1 : 1;
   if (previousTap && previousTap.direction===direction && performance.now()-previousTap.at<300) {
     previousTap = null;
-    if(host && !sending && Number.isFinite(video.duration)) {
+    if(canControl && !sending && Number.isFinite(video.duration)) {
       seekTo(video.currentTime + direction*10);
       notice(direction<0?'−10 s':'+10 s');
     }
@@ -161,7 +244,9 @@ function state(button, active, label) {
   button.setAttribute('aria-label', label);
 }
 function playback() {
-  state($('toggle'), !video.paused, video.paused ? 'Play' : 'Pause');
+  const playing=player.getPlaybackState()==='playing';
+  state($('toggle'),playing,playing?'Pause':'Play');
+  youtubeToggle.textContent=playing?'Pause together':'Play together';
   reveal();
 }
 for (const event of ['play','pause','ended']) video.addEventListener(event, playback);
@@ -172,10 +257,12 @@ function time(seconds) {
   return (hours ? hours + ':' + String(minutes).padStart(2,'0') : minutes) + ':' + String(total % 60).padStart(2,'0');
 }
 function timeline() {
-  const duration = Number.isFinite(video.duration) ? video.duration : 0;
-  seek.disabled = !host || !duration;
-  seek.max = duration;
-  if (!dragging) seek.value = video.currentTime;
+  const length=player.getDuration();
+  const duration=Number.isFinite(length)?length:0;
+  seek.disabled=!canControl||!duration;
+  youtubeBack.disabled=youtubeForward.disabled=!canControl||!duration;
+  seek.max=duration;
+  if(!dragging)seek.value=player.getCurrentTime();
   const position = Number(seek.value);
   $('elapsed').textContent = time(position);
   $('remaining').textContent = '−' + time(duration - position);
@@ -197,32 +284,68 @@ function buffers() {
 for (const event of ['timeupdate','durationchange','loadedmetadata','seeked']) video.addEventListener(event,timeline);
 for (const event of ['durationchange','loadedmetadata','progress','seeked']) video.addEventListener(event,buffers);
 function seekTo(seconds) {
-  if (!host || !latest || sending || !Number.isFinite(video.duration)) return;
-  const position = Math.min(video.duration, Math.max(0,seconds));
-  video.currentTime = position;
-  control(latest.playing && position < video.duration, position);
+  const duration=player.getDuration();
+  if(!canControl||(!latest&&!soloUrl)||sending||!(duration>0)||!Number.isFinite(duration))return;
+  const position=Math.min(duration,Math.max(0,seconds));
+  player.seek(position);
+  control(latest?.playing&&position<duration,position);
 }
-seek.oninput = () => { dragging = true; timeline(); reveal(); };
-seek.onchange = () => { const position = Number(seek.value); dragging = false; seekTo(position); };
-seek.onblur = () => { dragging = false; timeline(); };
-$('toggle').onclick = async () => {
-  if (!host || !latest || sending) return;
-  const play = video.paused;
-  try {
-    if (play) { if(video.ended) video.currentTime=0; await video.play(); enabled=true; }
-    else video.pause();
-    await control(play,video.currentTime);
-  } catch(e) { fail(e); }
+seek.oninput=()=>{dragging=true;timeline();reveal();};
+seek.onchange=()=>{const position=Number(seek.value);dragging=false;seekTo(position);};
+seek.onblur=()=>{dragging=false;timeline();};
+$('toggle').onclick=async()=>{
+  if(!canControl||(!latest&&!soloUrl)||sending||!player.isReady())return;
+  const play=player.getPlaybackState()!=='playing';
+  try{
+    if(play){if(player.getPlaybackState()==='ended')player.seek(0);await player.play();enabled=true;}
+    else player.pause();
+    if(player===embedded)commandUntil=performance.now()+2500;
+    await control(play,player.getCurrentTime());
+  }catch(e){fail(e);}
 };
-$('back').onclick = () => seekTo(video.currentTime - 10);
-$('forward').onclick = () => seekTo(video.currentTime + 10);
+$('back').onclick=()=>seekTo(player.getCurrentTime()-10);
+$('forward').onclick=()=>seekTo(player.getCurrentTime()+10);
+function optionButton(label,action){
+  const button=document.createElement('button');button.type='button';button.textContent=label;button.onclick=action;return button;
+}
+const youtubeTransport=document.createElement('div');
+youtubeTransport.className='youtube-transport';
+const youtubeBack=optionButton('Back 10 s',()=>$('back').click());
+const youtubeToggle=optionButton('Play together',()=>$('toggle').click());
+const youtubeForward=optionButton('Forward 10 s',()=>$('forward').click());
+youtubeToggle.disabled=!canControl;
+youtubeTransport.append(youtubeBack,youtubeToggle,youtubeForward);
+document.querySelector('.under-screen').after(youtubeTransport);
+const choices=document.createElement('div');
+choices.className='watch-choices';
+const speed=document.createElement('select');
+speed.setAttribute('aria-label','Playback speed');
+speed.append(...[0.5,0.75,1,1.25,1.5,2].map(rate=>new Option(rate+'×',rate)));
+speed.value='1';speed.hidden=!soloUrl;
+speed.onchange=()=>{if(soloUrl)video.playbackRate=Number(speed.value);};
+const quality=document.createElement('select');
+quality.hidden=true;quality.setAttribute('aria-label','Video quality');
+quality.onchange=()=>{const engine=hlsPlayers.get(video)?.engine;if(engine)engine.currentLevel=Number(quality.value);};
+video.addEventListener('sol-hls-levels',event=>{
+  quality.replaceChildren(new Option('Auto quality',-1),...event.detail.map((level,index)=>
+    new Option(level.height?(level.height+'p'):(Math.round(level.bitrate/1000)+' kbps'),index)));
+  quality.hidden=event.detail.length<=1;
+});
+const pip=optionButton('Picture in picture',async()=>{
+  try{if(document.pictureInPictureElement)await document.exitPictureInPicture();
+    else if(video.requestPictureInPicture)await video.requestPictureInPicture();
+    else video.webkitSetPresentationMode('picture-in-picture');}
+  catch(error){fail(error);}
+});
+pip.hidden=!document.pictureInPictureEnabled&&!video.webkitSetPresentationMode;
+choices.append(speed,quality,pip);youtubeTransport.after(choices);
 function volumeUI() {
   const volume = video.muted ? 0 : video.volume;
   $('volume').value = volume;
   $('volume').style.setProperty('--vol', volume*100+'%');
   state($('mute'), volume === 0, volume === 0 ? 'Unmute' : 'Mute');
 }
-function volume(value) { video.volume = Math.max(0,Math.min(1,value)); video.muted = video.volume === 0; volumeUI(); }
+function volume(value) { player.setVolume(Math.max(0,Math.min(1,value))); player.setMuted(video.volume === 0); volumeUI(); }
 $('volume').oninput = event => volume(Number(event.target.value));
 $('mute').onclick = () => {
   if (!video.volume) volume(1);
@@ -278,6 +401,7 @@ $('captions').onclick = () => {
 };
 for(const event of ['addtrack','removetrack','change']) video.textTracks.addEventListener(event,captionsUI);
 document.addEventListener('keydown',event=>{
+  if(player===embedded)return;
   if(event.altKey || event.ctrlKey || event.metaKey || event.target.isContentEditable ||
      event.target.closest('input,textarea,select,form,[contenteditable=true]')) return;
   if(event.key===' ' && event.target.closest('button')) return;
@@ -300,11 +424,27 @@ screen.orientation?.addEventListener?.('change',resumeRoom);
 video.addEventListener('waiting',()=>cinema.classList.add('waiting'));
 for(const event of ['playing','canplay','pause','error']) video.addEventListener(event,()=>cinema.classList.remove('waiting'));
 timeline(); volumeUI(); captionsUI(); playback();
-$('chat').onsubmit=async e=>{e.preventDefault();try{await api(base+'/chat',{name:$('name').value,text:$('message').value});$('message').value='';await poll();}catch(e){fail(e);}};await poll();setInterval(poll,1000);}
+if(id){
+  $('chat').onsubmit=async e=>{e.preventDefault();try{await api(base+'/chat',{name:$('name').value,text:$('message').value});$('message').value='';await poll();}catch(e){fail(e);}};
+  await poll();setInterval(poll,1000);
+}else{
+  $('status').textContent=soloUrl.format==='youtube'?'Loading YouTube…':'Loading video…';
+  if(soloUrl.format!=='youtube'){
+    video.addEventListener('loadedmetadata',()=>{
+      $('status').textContent='Ready';
+      player.play().then(()=>{enabled=true;}).catch(()=>{$('status').textContent='Press Play to start';});
+    },{once:true});
+    video.addEventListener('error',()=>{$('status').textContent='Playback unavailable';});
+  }
+  loadRoomSource(soloUrl);
+}
+}
+
 
 function setupHome() {
   document.body.classList.add('home-page');
   setupLobby();
+  setupWatchUrl({api,saveAdmission});
   const icons={
     search:'M21 21l-5-5m2-5a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z',
     play:'m8 5 11 7-11 7z',

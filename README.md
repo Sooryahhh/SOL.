@@ -2,6 +2,12 @@
 
 SOL runs as a public HTTPS website. Film rooms use a six-digit admitting code and separate host authorization. The hosted catalogue starts empty until an authorized source is configured.
 
+## Watch from URL
+
+Open Watch from URL and paste a direct HTTPS MP4, WebM, compatible MOV, HLS, or link to an embeddable YouTube video, Short, or live broadcast. Use the format selector for extensionless media. Cloud files need an official direct media URL. Sharing pages are not media URLs. HLS uses the native player where supported and HLS.js otherwise. HLS.js requires the media origin to permit cross-origin playlist and segment requests. Recent links are stored locally. Direct URLs containing query parameters, including signed links, are omitted from recent history.
+
+Play Now opens the existing theatre player in solo mode. Watch Together creates a private room, with the source available only to members and no public catalogue entry. Render checks initial DNS answers and never retrieves or proxies the supplied video. Actual playback goes directly from each browser to the content host. Redirects and HLS subrequests are handled by the browser and the host. Send room codes only to people who may receive the selected link. The host uses SOL's shared transport for synchronized YouTube playback. YouTube's own player controls, branding and ads remain available. Ads and live streams can limit synchronization. Set playback speed while watching solo to preserve a shared clock in rooms.
+
 ## Deploy on Render
 
 The existing sol-web-cinema service uses the free Docker plan in Singapore and follows main. To deploy the tested image without recompiling, publish the exported Linux image to a registry accessible to Render. Set SOL_RELEASE_IMAGE to its full registry reference ending in @sha256 and the registry manifest digest. For a private registry, configure its read credentials in Render. Set the existing service's Dockerfile path to ./Dockerfile.render and HTTP health check path to /ready. Apply the prepared settings to this service after approval. Render supplies PORT and SOL binds to 0.0.0.0. The production image includes the provider and defaults to SOL_EMBEDDED_PROVIDER=0.

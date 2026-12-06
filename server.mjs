@@ -2,6 +2,7 @@ import {theatreService} from './social.mjs';
 import {movieBox} from './moviebox.mjs';
 import {regionalCatalogue} from './regional.mjs';
 import {omssAdapter} from './omss.mjs';
+import {watchValidator} from './watch-validation.mjs';
 import http from 'node:http';
 import {createHash,randomBytes,timingSafeEqual} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
@@ -14,7 +15,7 @@ function providerFailure(send,error,message) {
  if([401,403,429].includes(error.providerStatus))return send(502,{error:'Provider returned HTTP '+error.providerStatus+'.',code:'provider_http_'+error.providerStatus});
  return send(503,{error:message,code:'provider_unavailable'});
 }
-export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMembership=process.env.NODE_ENV==='production',adminToken=process.env.SOL_ADMIN_TOKEN,regional=regionalCatalogue(),regionalLinks={},omss=omssAdapter()}={}){
+export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMembership=process.env.NODE_ENV==='production',adminToken=process.env.SOL_ADMIN_TOKEN,regional=regionalCatalogue(),regionalLinks={},omss=omssAdapter(),validateWatch=watchValidator({now})}={}){
  const digest=value=>createHash('sha256').update(value).digest();
  const adminDigest=typeof adminToken==='string'&&adminToken.length>=32?digest('Bearer '+adminToken):null;
  const results = new Map();
@@ -24,7 +25,7 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
  const omssLookup=id=>omss.lookup(id).catch(()=>null);
  async function omssReady(){return omss.configured&&await omss.ready().catch(()=>false);}
  const social=theatreService(rooms,now);
- const valid=(a,b)=>typeof a==='string'&&a.length===b.length&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
+ const valid=(a,b)=>typeof a==='string'&&/^[a-f0-9]{48}$/.test(a)&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
  const position=(r,t)=>Math.max(0,r.position+(r.playing?Math.max(0,t-r.at)/1000:0));
  const snapshot=r=>({movie:r.movie,playing:r.playing,position:position(r,now()),version:r.version,serverNow:now(),messages:r.messages});
  return http.createServer(async(req,res)=>{
@@ -44,9 +45,9 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
    if(!timingSafeEqual(adminDigest,digest(req.headers.authorization||'')))return send(401,{error:'Administrator credentials required'});
    if(req.method==='GET')return send(200,provider.configuration());
  }
- if(req.method==='GET'&&['/','/app.js','/style.css','/theatre.js','/theatre.css','/discovery.js','/hls.min.js','/hls-license.txt'].includes(path)){const name=path==='/'?'index.html':path.slice(1);const file=await readFile(new URL('public/'+name,import.meta.url));res.writeHead(200,{'Content-Type':name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':name.endsWith('.txt')?'text/plain':'text/html','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});res.end(file);return;}
+ if(req.method==='GET'&&['/','/app.js','/style.css','/theatre.js','/theatre.css','/discovery.js','/hls.min.js','/hls-license.txt','/watch-source.js','/watch-url.js'].includes(path)){const name=path==='/'?'index.html':path.slice(1);const file=await readFile(new URL('public/'+name,import.meta.url));res.writeHead(200,{'Content-Type':name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':name.endsWith('.txt')?'text/plain':'text/html','X-Content-Type-Options':'nosniff','Referrer-Policy':'strict-origin-when-cross-origin'});res.end(file);return;}
  function setRoomCookie(id,member){
-   if(requireMembership)res.appendHeader('Set-Cookie','sol_room='+member+'; Path=/api/rooms/'+id+'; HttpOnly; Secure; SameSite=Strict; Max-Age=86400');
+   if(requireMembership||rooms.get(id)?.movie.kind==='url')res.appendHeader('Set-Cookie','sol_room='+member+'; Path=/api/rooms/'+id+'; HttpOnly; Secure; SameSite=Strict; Max-Age=86400');
  }
  function remember(films) {
    for(const film of films){
@@ -134,13 +135,21 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
    return updated?send(200,updated):send(400,{error:'Only deployment-approved providers can be enabled.'});
  }
  if(path==='/api/join'&&req.method==='POST')return social.join(req.socket.remoteAddress,body.code,(status,data)=>{if(status===200)setRoomCookie(data.id,data.member);return send(status,data);});
+ if(path==='/api/watch/validate'&&req.method==='POST'){
+   try{return send(200,await validateWatch(body,req.socket.remoteAddress));}
+   catch(error){return send(error.status===429?429:400,{error:error.message});}
+ }
  if(path==='/api/rooms'&&req.method==='POST'){
    if(rooms.size>=100)return send(503,{error:'Room limit'});
    if(body.quality!==undefined&&!/^\d{3,4}p$/.test(body.quality))return send(400,{error:'Invalid quality'});
    const id=secret(),host=secret();
    const omssId=typeof body.movie==='string'&&/^omss:[1-9]\d{0,11}$/.test(body.movie)?body.movie.slice(5):null;
    let movie=catalog.get(body.movie);
-   if(omssId){
+   if(body.media!==undefined){
+     if(body.movie!==undefined)return send(400,{error:'Choose a catalogue movie or a URL.'});
+     try{movie={...await validateWatch(body.media,req.socket.remoteAddress),id,kind:'url'};}
+     catch(error){return send(error.status===429?429:400,{error:error.message});}
+   }else if(omssId){
      const media=await omssLookup(omssId);
      const source=media?.sources.find(s=>(!body.quality||s.quality===body.quality)&&
        (!body.mediaProvider||s.provider===body.mediaProvider)&&(!body.format||s.type===body.format));
@@ -157,7 +166,7 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
    return send(201,{id,host,...admission,...(omssId?{movie}:{})});
  }
  const match=/^\/api\/rooms\/([a-f0-9]{48})(?:\/(control|chat|video|social|captions))?$/.exec(path);if(!match)return send(404,{error:'Not found'});const r=rooms.get(match[1]);if(!r)return send(404,{error:'Room expired or invalid'});
- if(requireMembership && (!match[2] || match[2]==='chat') && !social.isMember(r,req))return send(403,{error:'Join with the room code first.'});
+ if((requireMembership||r.movie.kind==='url') && (!match[2] || match[2]==='chat') && !social.isMember(r,req))return send(403,{error:'Join with the room code first.'});
  if(req.method==='POST'&&match[2]==='social')return social.action(r,req,body,send);
  if(req.method==='GET' && ['video','captions'].includes(match[2]) && r.movie.id.includes(':')){
    if(requireMembership && !social.isMember(r,req))return send(403,{error:'Join the room to play this film.'});

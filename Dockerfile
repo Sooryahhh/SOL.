@@ -25,7 +25,7 @@ RUN npm pack hls.js@1.7.4 --ignore-scripts --silent \
 FROM node:24-bookworm-slim AS sol-base
 WORKDIR /app
 COPY public/ public/
-COPY catalog.json catalogue.mjs regional.mjs moviebox.mjs omss.mjs server.mjs social.mjs package.json ./
+COPY catalog.json catalogue.mjs regional.mjs moviebox.mjs omss.mjs server.mjs social.mjs watch-validation.mjs package.json ./
 COPY start-cloud.sh ./
 ENV HOST=0.0.0.0 NODE_ENV=production
 USER node
