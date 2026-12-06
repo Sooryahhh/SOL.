@@ -3,6 +3,30 @@ import assert from 'node:assert/strict';
 import {omssConfig,omssAdapter,privateOmssServer} from './omss.mjs';
 import {createApp} from './server.mjs';
 
+test('native CinePro adapter expects the pinned health and responseId contract',async ()=>{
+  const calls=[];
+  const config={providers:new Set(['approved']),hosts:new Set(['approved.invalid']),entries:new Map()};
+  const adapter=omssAdapter({native:true,config,nativeIds:new Set(['123','456']),request:async(url,options)=>{
+    const parsed=new URL(url);
+    assert.equal(parsed.origin,'http://127.0.0.1:8789');
+    assert.equal(options.redirect,'error');
+    assert.equal(options.headers.Authorization,undefined);
+    calls.push(parsed.pathname);
+    if(parsed.pathname==='/v1/health')return Response.json({name:'CinePro',version:'1.0.0',spec:'omss',status:'degraded'});
+    if(parsed.pathname==='/v1/movies/456')return new Response(null,{status:404});
+    return Response.json({responseId:'upstream',sources:[
+      {id:'source',url:'https://approved.invalid/movie.m3u8',type:'hls',quality:'FHD',streamable:true,provider:{id:'approved'}},
+      {id:'proxy',url:'http://127.0.0.1:8789/v1/proxy?data=opaque',type:'hls',streamable:true,provider:{id:'approved'}}
+    ],subtitles:[],diagnostics:[]});
+  }});
+  assert.equal(await adapter.health(),'degraded');
+  assert.deepEqual((await adapter.lookup('123')).sources.map(item=>[item.id,item.quality]),[['source','1080p']]);
+  assert.equal(await adapter.lookup('999'),null);
+  assert.equal(await adapter.lookup('456'),null);
+  assert.equal(await adapter.lookup('456'),null);
+  assert.deepEqual(calls,['/v1/health','/v1/movies/123','/v1/movies/456']);
+});
+
 test('private OMSS resolution validates approved sources and fixes the selected room timeline',async t=>{
   const media={id:'fixture',sources:[
     {id:'one',streamable:true,type:'mp4',quality:'HD',url:'https://approved.invalid/title.mp4',provider:{id:'approved'}},

@@ -1,20 +1,58 @@
 import {categories,setupDiscovery} from './discovery.js';
 
 const nativeHls=Boolean(document.createElement('video').canPlayType('application/vnd.apple.mpegurl'));
+const hlsAvailable=nativeHls||typeof globalThis.MediaSource?.isTypeSupported==='function'||
+  typeof globalThis.ManagedMediaSource?.isTypeSupported==='function';
+let hlsScript;
+const hlsPlayers=new WeakMap();
+function loadHls(){
+  hlsScript??=new Promise((resolve,reject)=>{
+    const script=document.createElement('script');
+    script.src='/hls.min.js';
+    script.onload=()=>globalThis.Hls?.isSupported()?resolve(globalThis.Hls):reject(Error('HLS is unavailable in this browser.'));
+    script.onerror=()=>reject(Error('The HLS player could not load.'));
+    document.head.append(script);
+  }).catch(error=>{hlsScript=undefined;throw error;});
+  return hlsScript;
+}
+function clearHls(player){
+  hlsPlayers.get(player)?.engine?.destroy();
+  hlsPlayers.delete(player);
+}
 const recovery=new WeakMap();
 function setMovieSource(player,movie){
-  if(movie.format==='hls'&&!nativeHls)throw Error('This browser needs native HLS support for this source.');
+  if(movie.format==='hls'&&!hlsAvailable)throw Error('This browser does not support HLS.');
+  clearHls(player);
+  player.dataset.source=movie.url;
   player.removeEventListener('error',recovery.get(player));
   if(movie.subtitles?.length)player.crossOrigin='anonymous';
   else player.removeAttribute('crossorigin');
-  player.src=movie.url;
+  if(movie.format==='hls'&&!nativeHls){
+    const state={};
+    hlsPlayers.set(player,state);
+    player.removeAttribute('src');
+    loadHls().then(Hls=>{
+      if(hlsPlayers.get(player)!==state)return;
+      const engine=new Hls();
+      state.engine=engine;
+      engine.on(Hls.Events.ERROR,(_,data)=>{
+        if(!data.fatal)return;
+        if(data.type===Hls.ErrorTypes.NETWORK_ERROR&&!state.retried){state.retried=true;engine.startLoad();}
+        else {clearHls(player);player.dispatchEvent(new Event('error'));}
+      });
+      engine.attachMedia(player);
+      engine.loadSource(movie.url);
+    }).catch(()=>{
+      if(hlsPlayers.get(player)===state){clearHls(player);player.dispatchEvent(new Event('error'));}
+    });
+  }else player.src=movie.url;
   attachProviderCaptions(player,movie.url);
   for(const {label,url} of movie.subtitles||[]){
     const track=document.createElement('track');
     track.kind='captions';track.label=label;track.src=url;track.dataset.provider='';
     player.append(track);
   }
-  if(movie.format){
+  if(movie.format==='mp4'||movie.format==='hls'&&nativeHls){
     const retry=()=>{
       if(player.error?.code!==2)return;
       player.removeEventListener('error',retry);
@@ -58,7 +96,7 @@ const id=new URLSearchParams(location.search).get('room');
 if(!id) setupHome();
 else{const base='/api/rooms/'+encodeURIComponent(id),host=sessionStorage.getItem('host:'+id);setupTheatre(id,host);let enabled=false,latest=null,polling=false,sending=false,epoch=0; $('library').hidden=true;$('room').hidden=false;for(const x of ['toggle','back','forward'])$(x).disabled=!host;
 function sync(){if(!latest||!enabled||video.readyState<1)return;const target=latest.position+(latest.playing?(performance.now()-latest.received)/1000:0);if(Number.isFinite(video.duration)&&target>=video.duration){video.pause();return;}if(Math.abs(video.currentTime-target)>1.2)video.currentTime=target;if(latest.playing&&video.paused)video.play().catch(()=>{$('status').textContent='Tap Enable playback to allow browser playback';enabled=false;});else if(!latest.playing&&!video.paused)video.pause();}
-async function poll(){if(polling||sending)return;polling=true;try{const revision=epoch,start=performance.now(),s=await api(base);if(sending||revision!==epoch)return;latest={...s,position:s.position+(s.playing?(performance.now()-start)/2000:0),received:performance.now()};if(!video.getAttribute('src')){setMovieSource(video,s.movie);$('title').textContent=s.movie.title;}sync();$('status').textContent=(host?'Host':'Guest')+' · '+(s.playing?'Playing':'Paused')+' · '+(enabled?'Sync enabled':'Tap Enable playback');$('messages').replaceChildren(...s.messages.map(m=>{const p=document.createElement('p');p.textContent=m.name+': '+m.text;return p;}));}catch(e){$('status').textContent='Reconnecting?';fail(e);}finally{polling=false;}}
+async function poll(){if(polling||sending)return;polling=true;try{const revision=epoch,start=performance.now(),s=await api(base);if(sending||revision!==epoch)return;latest={...s,position:s.position+(s.playing?(performance.now()-start)/2000:0),received:performance.now()};if(video.dataset.source!==s.movie.url){setMovieSource(video,s.movie);$('title').textContent=s.movie.title;}sync();$('status').textContent=(host?'Host':'Guest')+' · '+(s.playing?'Playing':'Paused')+' · '+(enabled?'Sync enabled':'Tap Enable playback');$('messages').replaceChildren(...s.messages.map(m=>{const p=document.createElement('p');p.textContent=m.name+': '+m.text;return p;}));}catch(e){$('status').textContent='Reconnecting?';fail(e);}finally{polling=false;}}
 $('enable').onclick=async()=>{try{await video.play();enabled=true;sync();}catch(e){fail(e);}};video.addEventListener('loadedmetadata',sync);video.addEventListener('error',()=>fail(Error('Browser could not play this source. Check availability and codec.')));
 async function control(playing,position){if(!host||sending||!latest)return;sending=true;epoch++;try{const s=await api(base+'/control',{playing,position},host);latest={...s,received:performance.now()};sync();}catch(e){fail(e);}finally{sending=false;}}
 const cinema = $('cinema'), deck = $('deck'), seek = $('seek');
@@ -369,7 +407,7 @@ function setupHome() {
         const place=details.open?$('details-playback'):$('home-status');
         try{
           const options=await api('/api/regional/playback?id='+encodeURIComponent(movie.id));
-          const variant=movie.omssVariant||options.variants?.find(item=>item.type==='mp4'||nativeHls);
+          const variant=movie.omssVariant||options.variants?.find(item=>item.type==='mp4'||hlsAvailable);
           if(!variant)throw Error('No compatible authorized source is available.');
           const room=await api('/api/rooms',{movie:movie.playbackId,quality:variant.quality||undefined,mediaProvider:variant.provider,format:variant.type});
           if(party){saveAdmission(room);location.assign('/?room='+room.id);}
@@ -445,7 +483,7 @@ function setupHome() {
     try{localStorage.setItem('sol-continue',JSON.stringify([...history]));}catch{}
   }
   window.addEventListener('pagehide',saveProgress);
-  solo.onclose=()=>{saveProgress();activeSolo=null;if(discovery?.active)discovery.refresh();soloRevision++;const v=$('solo-video');v.pause();v.removeAttribute('src');v.load();};
+  solo.onclose=()=>{saveProgress();activeSolo=null;if(discovery?.active)discovery.refresh();soloRevision++;const v=$('solo-video');clearHls(v);v.pause();v.removeAttribute('src');v.load();};
   function save(movie) {
     if(saved.has(movie.id))saved.delete(movie.id);else saved.set(movie.id,movie);
     try { localStorage.setItem('sol-watchlist',JSON.stringify([...saved.values()])); }
@@ -521,7 +559,7 @@ function setupHome() {
       $('details-playback').textContent='Checking playback availability…';
       api('/api/regional/playback?id='+encodeURIComponent(movie.id)).then(({playbackId,variants})=>{
         if(!details.open||details.dataset.movie!==detailId)return;
-        const compatible=variants?.filter(item=>item.type==='mp4'||nativeHls);
+        const compatible=variants?.filter(item=>item.type==='mp4'||hlsAvailable);
         const allowed=playbackId&&(!variants||compatible.length);
         $('details-playback').textContent=allowed?'':'No compatible authorized playback source is available for this title.';
         buttons.replaceChildren(...actions({...movie,playbackId:allowed?playbackId:null}));

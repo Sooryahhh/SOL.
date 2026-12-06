@@ -44,7 +44,7 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
    if(!timingSafeEqual(adminDigest,digest(req.headers.authorization||'')))return send(401,{error:'Administrator credentials required'});
    if(req.method==='GET')return send(200,provider.configuration());
  }
- if(req.method==='GET'&&['/','/app.js','/style.css','/theatre.js','/theatre.css','/discovery.js'].includes(path)){const name=path==='/'?'index.html':path.slice(1);res.writeHead(200,{'Content-Type':name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});res.end(await readFile(new URL('public/'+name,import.meta.url)));return;}
+ if(req.method==='GET'&&['/','/app.js','/style.css','/theatre.js','/theatre.css','/discovery.js','/hls.min.js','/hls-license.txt'].includes(path)){const name=path==='/'?'index.html':path.slice(1);const file=await readFile(new URL('public/'+name,import.meta.url));res.writeHead(200,{'Content-Type':name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':name.endsWith('.txt')?'text/plain':'text/html','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});res.end(file);return;}
  function setRoomCookie(id,member){
    if(requireMembership)res.appendHeader('Set-Cookie','sol_room='+member+'; Path=/api/rooms/'+id+'; HttpOnly; Secure; SameSite=Strict; Max-Age=86400');
  }
@@ -119,7 +119,10 @@ export function createApp({movies=[],now=Date.now,provider=movieBox(),requireMem
  if(req.method==='GET'&&path==='/health/streaming'){
    const diagnostics=await provider.diagnostics?.()??{provider:'unconfigured',upstream:'not_checked',catalogue:'not_checked',streaming:'unverified'};
    return send(200,{server:'ok',directCatalogue:catalog.size,...diagnostics,
-     omss:{ready:await omssReady(),providers:omss.enabled,configuredTitles:omss.ids.size,delivery:'direct'}});
+     omss:{ready:await omssReady(),providers:omss.enabled,configuredTitles:omss.ids.size,delivery:'direct'},
+     cinepro:{version:'1.0.0',revision:'98ba005f75d2675877774f5a676b3bc1c4150c27',active:omss.native,
+       status:omss.native?await omss.health().catch(()=>'unavailable'):'inactive',
+       blocker:omss.native?null:process.env.SOL_CINEPRO_BLOCKER||null,registeredProviders:[]}});
  }
  for(const [id,r] of rooms)if(now()-r.touched>86400000)rooms.delete(id);
  let body={};if(req.method==='POST'){if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']??''))return send(415,{error:'JSON required'});let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>(path.endsWith("/social")?65536:8192))return send(413,{error:'Too large'});}body=JSON.parse(raw);if(!body||typeof body!=='object'||Array.isArray(body))return send(400,{error:'Invalid body'});}

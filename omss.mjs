@@ -19,7 +19,7 @@ function permittedUrl(value,hosts){
 }
 
 function normalize(payload,providers,hosts){
-  if(!payload||typeof payload.id!=='string'||!Array.isArray(payload.sources)||
+  if(!payload||typeof (payload.responseId??payload.id)!=='string'||!Array.isArray(payload.sources)||
     !Array.isArray(payload.subtitles)||!Array.isArray(payload.diagnostics))return null;
   const sources=[];
   for(const item of payload.sources.slice(0,16)){
@@ -72,25 +72,31 @@ export function privateOmssServer({token,entries}){
   });
 }
 
-export function omssAdapter({config=omssConfig(),token=process.env.SOL_OMSS_TOKEN,request=fetch,now=Date.now}={}){
+export function omssAdapter({config=omssConfig(),token=process.env.SOL_OMSS_TOKEN,request=fetch,now=Date.now,
+  native=process.env.SOL_CINEPRO_ACTIVE==='1',nativeIds=csv(process.env.SOL_CINEPRO_TMDB_IDS)}={}){
   const cache=new Map();
+  const ids=native?new Set([...nativeIds].filter(id=>movieId.test(id)&&config.providers.size)):new Set(config.entries.keys());
   let active=0;
   async function get(path){
-    if(!token||active>=8)throw Error('OMSS unavailable');
+    if((!native&&!token)||active>=8)throw Error('OMSS unavailable');
     active++;
     try{
       const response=await request(base+path,{redirect:'error',signal:AbortSignal.timeout(2500),
-        headers:{Authorization:'Bearer '+token,Accept:'application/json; charset=utf-8'}});
+        headers:{...(!native?{Authorization:'Bearer '+token}:{}),Accept:'application/json; charset=utf-8'}});
       if(response.status===404){await response.body?.cancel();return null;}
       if(!response.ok){await response.body?.cancel();throw Error('OMSS unavailable');}
       return await response.json();
     }finally{active--;}
   }
   async function lookup(id){
-    if(!config.entries.has(id))return null;
+    if(!ids.has(id))return null;
     const found=cache.get(id);
     if(found?.until>now())return found.value;
     const value=get('/v1/movies/'+id+'?platform=web').then(raw=>{
+      if(!raw&&native){
+        cache.set(id,{value:Promise.resolve(null),until:now()+30000});
+        return null;
+      }
       const data=normalize(raw,config.providers,config.hosts);
       if(!data)throw Error('Invalid OMSS response');
       const expires=raw.expiresAt===undefined?Infinity:Date.parse(raw.expiresAt);
@@ -101,9 +107,15 @@ export function omssAdapter({config=omssConfig(),token=process.env.SOL_OMSS_TOKE
     cache.set(id,{value,until:now()+2500});
     return value;
   }
-  return {configured:Boolean(token),ids:new Set(config.entries.keys()),lookup,
-    ready:async()=>Boolean((await get('/v1')).status==='ok'),
-    enabled:[...new Set([...config.entries.values()].flatMap(entry=>normalize(entry,config.providers,config.hosts).sources.map(s=>s.provider)))]};
+  async function health(){
+    const result=await get(native?'/v1/health':'/v1');
+    if(native&&result?.name==='CinePro'&&result.version==='1.0.0'&&result.spec==='omss'&&
+       ['degraded','operational'].includes(result.status))return result.status;
+    return !native&&result?.status==='ok'?'ok':'unavailable';
+  }
+  return {configured:native||Boolean(token),ids,lookup,native,health,
+    ready:async()=>await health()!=='unavailable',
+    enabled:native?[]:[...new Set([...config.entries.values()].flatMap(entry=>normalize(entry,config.providers,config.hosts).sources.map(s=>s.provider)))]};
 }
 
 if(process.argv[1]===fileURLToPath(import.meta.url)){
