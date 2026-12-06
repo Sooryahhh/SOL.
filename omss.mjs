@@ -1,0 +1,115 @@
+import {createHash, randomUUID, timingSafeEqual} from 'node:crypto';
+import {createServer} from 'node:http';
+import {fileURLToPath} from 'node:url';
+
+const base='http://127.0.0.1:8789';
+const movieId=/^[1-9]\d{0,11}$/;
+const nameId=/^[\w-]{1,80}$/;
+const qualities=new Map([['4K','2160p'],['FHD','1080p'],['HD','720p'],['SD','480p']]);
+const csv=value=>new Set((value||'').split(',').map(entry=>entry.trim().toLowerCase()).filter(Boolean));
+const hash=value=>createHash('sha256').update(value).digest();
+
+function permittedUrl(value,hosts){
+  try{
+    const url=new URL(value);
+    // This integration delivers public, rights-cleared media directly. A URL
+    // needing a credential must use a separately approved delivery contract.
+    if(url.protocol==='https:'&&!url.username&&!url.password&&!url.port&&!url.search&&!url.hash&&hosts.has(url.hostname))return url.href;
+  }catch{}
+}
+
+function normalize(payload,providers,hosts){
+  if(!payload||typeof payload.id!=='string'||!Array.isArray(payload.sources)||
+    !Array.isArray(payload.subtitles)||!Array.isArray(payload.diagnostics))return null;
+  const sources=[];
+  for(const item of payload.sources.slice(0,16)){
+    const url=permittedUrl(item?.url,hosts);
+    const quality=qualities.get(item?.quality)||'';
+    if(url&&item?.streamable===true&&!item.headers&&['mp4','hls'].includes(item.type)&&
+      nameId.test(item.id||'')&&providers.has(item.provider?.id)){
+      sources.push({id:item.id,url,type:item.type,quality,provider:item.provider.id});
+    }
+  }
+  sources.sort((a,b)=>Number(b.type==='mp4')-Number(a.type==='mp4'));
+  const subtitles=payload.subtitles.slice(0,16).flatMap(item=>{
+    const url=permittedUrl(item?.url,hosts);
+    return url&&item?.format==='vtt'&&!item.headers&&providers.has(item.provider?.id)&&typeof item.label==='string'?
+      [{url,label:item.label.slice(0,80),provider:item.provider.id}]:[];
+  });
+  return {sources,subtitles};
+}
+
+export function omssConfig(env=process.env){
+  const providers=csv(env.SOL_OMSS_PROVIDERS), hosts=csv(env.SOL_OMSS_MEDIA_HOSTS);
+  const manifest=JSON.parse(env.SOL_OMSS_MOVIES_JSON||'{}');
+  if(!manifest||Array.isArray(manifest)||typeof manifest!=='object')throw Error('Invalid SOL OMSS catalogue');
+  const entries=new Map();
+  for(const [id,entry] of Object.entries(manifest)){
+    const result=normalize(entry,providers,hosts);
+    if(!movieId.test(id)||!result?.sources.length)throw Error('Invalid or unapproved OMSS catalogue entry');
+    entries.set(id,entry);
+  }
+  return {providers,hosts,entries};
+}
+
+export function privateOmssServer({token,entries}){
+  if(typeof token!=='string'||token.length<32)throw Error('Internal OMSS token missing');
+  const expected=hash('Bearer '+token);
+  return createServer((req,res)=>{
+    const send=(status,body)=>{
+      res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});
+      res.end(JSON.stringify(body));
+    };
+    if(!timingSafeEqual(expected,hash(req.headers.authorization||'')))return send(401,{error:{code:'UNAUTHORIZED',message:'Credentials required'}});
+    if(req.method!=='GET')return send(405,{error:{code:'METHOD_NOT_ALLOWED',message:'GET required'}});
+    const url=new URL(req.url,base);
+    if(['/', '/v1'].includes(url.pathname))return send(200,{name:'SOL private OMSS',version:'1.1.0',status:'ok'});
+    const match=/^\/v1\/movies\/([1-9]\d{0,11})$/.exec(url.pathname);
+    if(!match||url.search!=='?platform=web')return send(400,{error:{code:'INVALID_PARAMETER',message:'Expected a TMDB movie ID and web platform'},traceId:randomUUID()});
+    const entry=entries.get(match[1]);
+    if(!entry)return send(404,{error:{code:'NO_SOURCES_AVAILABLE',message:'No approved sources'},traceId:randomUUID()});
+    return send(200,entry);
+  });
+}
+
+export function omssAdapter({config=omssConfig(),token=process.env.SOL_OMSS_TOKEN,request=fetch,now=Date.now}={}){
+  const cache=new Map();
+  let active=0;
+  async function get(path){
+    if(!token||active>=8)throw Error('OMSS unavailable');
+    active++;
+    try{
+      const response=await request(base+path,{redirect:'error',signal:AbortSignal.timeout(2500),
+        headers:{Authorization:'Bearer '+token,Accept:'application/json; charset=utf-8'}});
+      if(response.status===404){await response.body?.cancel();return null;}
+      if(!response.ok){await response.body?.cancel();throw Error('OMSS unavailable');}
+      return await response.json();
+    }finally{active--;}
+  }
+  async function lookup(id){
+    if(!config.entries.has(id))return null;
+    const found=cache.get(id);
+    if(found?.until>now())return found.value;
+    const value=get('/v1/movies/'+id+'?platform=web').then(raw=>{
+      const data=normalize(raw,config.providers,config.hosts);
+      if(!data)throw Error('Invalid OMSS response');
+      const expires=raw.expiresAt===undefined?Infinity:Date.parse(raw.expiresAt);
+      if(!(expires>now()))return null;
+      cache.set(id,{value:Promise.resolve(data),until:Math.min(now()+60000,expires)});
+      return data;
+    }).catch(error=>{cache.delete(id);throw error;});
+    cache.set(id,{value,until:now()+2500});
+    return value;
+  }
+  return {configured:Boolean(token),ids:new Set(config.entries.keys()),lookup,
+    ready:async()=>Boolean((await get('/v1')).status==='ok'),
+    enabled:[...new Set([...config.entries.values()].flatMap(entry=>normalize(entry,config.providers,config.hosts).sources.map(s=>s.provider)))]};
+}
+
+if(process.argv[1]===fileURLToPath(import.meta.url)){
+  const server=privateOmssServer({token:process.env.SOL_OMSS_TOKEN,entries:omssConfig().entries});
+  server.listen(8789,'127.0.0.1',()=>console.log('SOL private OMSS listening on loopback port 8789'));
+  const stop=()=>{server.close();setTimeout(()=>server.closeAllConnections(),2000).unref();};
+  process.once('SIGTERM',stop);
+  process.once('SIGINT',stop);
+}
